@@ -2,9 +2,14 @@
 
 let csrfToken = '';
 let toastTimer = null;
+let authRequiredHandler = null;
 
 export function setCsrfToken(token) {
   csrfToken = token || '';
+}
+
+export function setAuthRequiredHandler(fn) {
+  authRequiredHandler = typeof fn === 'function' ? fn : null;
 }
 
 export function getCsrfToken() {
@@ -72,6 +77,11 @@ const ERROR_MESSAGES = {
   custom_note_required: '选择「自定义指定」时请先在输入框填写具体方案',
   reject_note_required: '打回返修必须填写镜号或具体修改意见',
   csrf_invalid: '页面安全令牌已刷新，请重试',
+  auth_required: '请先验证局域网访问口令',
+  invalid_access_code: '访问口令不正确，请核对本机顶栏口令',
+  too_many_attempts: '口令尝试次数过多，请 5 分钟后再试',
+  loopback_only: '仅允许在本机浏览器执行该操作',
+  env_access_code_locked: '当前口令由环境变量固定指定，请更新环境变量后重启服务',
 };
 
 function formatApiError(data, status) {
@@ -122,6 +132,9 @@ async function requestJson(url, options = {}) {
     await apiBootstrap();
     return requestJson(url, { ...fetchOptions, _csrfRetried: true });
   }
+  if (resp.status === 401 && data?.error === 'auth_required' && !url.startsWith('/api/auth/')) {
+    if (authRequiredHandler) authRequiredHandler();
+  }
   if (!resp.ok || data?.ok === false) {
     const err = new Error(formatApiError(data, resp.status));
     err.status = resp.status;
@@ -129,6 +142,41 @@ async function requestJson(url, options = {}) {
     throw err;
   }
   return data;
+}
+
+// 0. 局域网鉴权与连接信息
+export async function apiAuthStatus() {
+  const data = await requestJson('/api/auth/status');
+  if (data.csrfToken) setCsrfToken(data.csrfToken);
+  return data;
+}
+
+export async function apiAuthLogin(accessCode) {
+  const data = await requestJson('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ accessCode }),
+  });
+  if (data.csrfToken) setCsrfToken(data.csrfToken);
+  return data;
+}
+
+export async function apiAuthLogout() {
+  return requestJson('/api/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function apiLanInfo(base = '') {
+  const qs = base ? `?base=${encodeURIComponent(base)}` : '';
+  return requestJson(`/api/lan-info${qs}`);
+}
+
+export async function apiRotateLanCode(base = '') {
+  return requestJson('/api/lan-info/rotate', {
+    method: 'POST',
+    body: JSON.stringify({ base }),
+  });
 }
 
 // 1. 启动元数据与 CSRF

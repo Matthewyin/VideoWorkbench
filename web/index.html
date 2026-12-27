@@ -7,6 +7,25 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <main class="wb-auth-gate wb-hidden" id="wbAuthGate" aria-label="局域网访问验证">
+    <div class="wb-auth-card">
+      <h1 class="wb-wordmark">制片台 · 局域网访问验证</h1>
+      <p class="wb-body-copy">请输入本机工作台顶栏「局域网连接」显示的访问口令，或用手机相机扫描本机顶栏二维码一键免输登录。验证通过后本设备保持 30 天免登。</p>
+      <p class="wb-auth-warning wb-hidden" id="authQrWarning" role="alert">扫码链接已失效或已被使用，请在本机重新打开「局域网连接」获取新二维码，或直接输入访问口令。</p>
+      <form id="authLoginForm" class="wb-auth-form">
+        <div class="wb-field">
+          <label for="authCodeInput">访问口令</label>
+          <div class="wb-auth-input-row">
+            <input type="password" class="wb-input" id="authCodeInput" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="例如 ABCD-EFGH-JKLM" required>
+            <button type="button" class="wb-btn-secondary" id="authToggleVisBtn" aria-pressed="false">显示</button>
+          </div>
+        </div>
+        <button type="submit" class="wb-btn-primary" id="authSubmitBtn">验证并保持 30 天登录</button>
+        <p class="wb-feedback wb-hidden" id="authFeedback" role="alert"></p>
+      </form>
+    </div>
+  </main>
+
   <div class="wb-app" id="wbApp">
     <header class="wb-nav">
       <div class="wb-brand-group">
@@ -25,6 +44,7 @@
       <div class="wb-telemetry" id="topTelemetry">
         <span>外置盘 <strong id="diskStatus">检测中</strong></span>
         <span>远端 <strong id="remoteStatus">待探测</strong></span>
+        <button type="button" class="wb-btn-secondary wb-lan-trigger" id="lanAccessBtn">局域网连接</button>
       </div>
     </header>
 
@@ -37,6 +57,18 @@
     <section id="viewSlate" class="wb-slate-view wb-hidden" aria-label="片库与新片立项"></section>
 
     <div class="wb-toast wb-hidden" id="wbToast" role="status" aria-live="polite"></div>
+  </div>
+
+  <div class="wb-modal-backdrop wb-hidden" id="wbLanModal" role="dialog" aria-modal="true" aria-labelledby="lanModalTitle">
+    <div class="wb-modal-card">
+      <div class="wb-modal-head">
+        <h2 class="wb-h2" id="lanModalTitle">局域网连接</h2>
+        <button type="button" class="wb-btn-secondary" id="lanModalCloseBtn">关闭</button>
+      </div>
+      <div class="wb-modal-body" id="lanModalBody">
+        <p class="wb-subtext">正在读取本机局域网地址...</p>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/app.mjs"></script>

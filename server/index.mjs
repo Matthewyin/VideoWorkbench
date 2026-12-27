@@ -9,7 +9,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { matrixDefaults } from "../web/matrix.mjs";
 import { openWorkbenchDb } from "./db.mjs";
 import { createGateSigner } from "./gate-signer.mjs";
+import {
+  buildLanEndpoints,
+  createLanAuthManager,
+  isAllowedHostAndOrigin,
+  isDirectLoopbackRequest,
+  isLoopbackHost,
+  isValidListenHost,
+  resolveSafeBaseUrl,
+} from "./lan-auth.mjs";
 import { createOrcaBridge } from "./orca-bridge.mjs";
+import { renderQrSvg } from "./qr-svg.mjs";
 import { createRemoteProbe } from "./remote-probe.mjs";
 import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects } from "./scanner.mjs";
 
@@ -45,25 +55,6 @@ const MIME_TYPES = {
 };
 
 const FORBIDDEN_MEDIA_RE = /(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|(?:回执|receipt|drafts?)(?:[-_][^/]*)?\.json$|\.key$|\.pem$)/i;
-
-function isLoopbackHost(host) {
-  return host === "127.0.0.1" || host === "::1";
-}
-
-function isAllowedHostHeader(headerVal = "") {
-  const host = String(headerVal).split(":")[0].toLowerCase();
-  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "";
-}
-
-function isAllowedOrigin(origin = "") {
-  if (!origin) return true;
-  try {
-    const u = new URL(origin);
-    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
-  } catch {
-    return false;
-  }
-}
 
 function sendJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
@@ -302,11 +293,14 @@ export function createWorkbenchServer({
   host = process.env.HOST || "127.0.0.1",
   port = Number(process.env.PORT || 18420),
   orcaBin = process.env.WORKBENCH_ORCA_BIN || process.env.ORCA_CLI_COMMAND || "orca",
+  allowLan = false,
 } = {}) {
-  if (!isLoopbackHost(host)) {
-    throw new Error(`Refusing to bind non-loopback host "${host}". Only 127.0.0.1 or ::1 is allowed.`);
+  if (!isValidListenHost(host)) {
+    throw new Error(`Refusing to bind invalid host "${host}". Only loopback, 0.0.0.0, ::, or a local network interface address is allowed.`);
   }
 
+  const lanEnabled = !isLoopbackHost(host) || Boolean(allowLan);
+  const lanAuth = createLanAuthManager({ dataDir });
   const db = openWorkbenchDb(dataDir);
   const orcaBridge = createOrcaBridge({ orcaBin });
   const gateSigner = createGateSigner({ repoRoot });
@@ -446,16 +440,147 @@ export function createWorkbenchServer({
     return false;
   }
 
+  function getEffectiveListenPort() {
+    const addr = server.address();
+    return typeof addr === "object" && addr ? addr.port : port;
+  }
+
+  function buildLanInfoPayload(req, requestedBase = "") {
+    const effectivePort = getEffectiveListenPort();
+    const endpoints = buildLanEndpoints(effectivePort);
+    const isLoopback = isDirectLoopbackRequest(req);
+    const payload = {
+      ok: true,
+      listenHost: host,
+      lanReachable: !isLoopbackHost(host),
+      lanEnabled,
+      isLoopback,
+      endpoints,
+    };
+    // 仅本机屏幕直连可获取明文口令与新扫码票据，避免通过局域网 HTTP 暴露
+    if (isLoopback) {
+      const selectedBaseUrl = resolveSafeBaseUrl(requestedBase, endpoints);
+      payload.accessCode = lanAuth.getAccessCode();
+      payload.envLocked = lanAuth.isEnvLocked();
+      payload.qrExpiresInSec = lanAuth.qrTicketTtlSec;
+      payload.selectedBaseUrl = selectedBaseUrl;
+      if (selectedBaseUrl) {
+        const ticket = lanAuth.issueQrTicket();
+        const qrLoginUrl = `${selectedBaseUrl.replace(/\/+$/, "")}/api/auth/qr-login?ticket=${ticket}`;
+        payload.qrLoginUrl = qrLoginUrl;
+        payload.qrSvg = renderQrSvg(qrLoginUrl, { size: 220, margin: 4 });
+      }
+    }
+    return payload;
+  }
+
   const server = http.createServer(async (req, res) => {
     let pathname = "/";
     try {
-      const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
+      // 固定合法基准地址仅用于解析 pathname 与 searchParams，Host/Origin 合法性交由下方白名单校验
+      const reqUrl = new URL(req.url || "/", "http://localhost");
       pathname = decodeURIComponent(reqUrl.pathname);
 
-      // 安全边界：Host 与 Origin 校验（仅对只读 GET /sandbox/* 放行沙盒 iframe 携带的 Origin: null，/api/* 等路由继续拒绝）
+      // 安全边界：动态 Host 与 Origin 校验（仅对只读 GET /sandbox/* 放行沙盒 iframe 携带的 Origin: null）
       const allowSandboxNullOrigin = req.method === "GET" && pathname.startsWith("/sandbox/") && req.headers.origin === "null";
-      if (!isAllowedHostHeader(req.headers.host) || (!allowSandboxNullOrigin && !isAllowedOrigin(req.headers.origin))) {
+      if (!isAllowedHostAndOrigin(req, { lanEnabled, allowSandboxNullOrigin })) {
         return sendJson(res, 403, { ok: false, error: "origin_forbidden" });
+      }
+
+      // 0a. GET /api/auth/status（登录前可访问）
+      if (req.method === "GET" && pathname === "/api/auth/status") {
+        return sendJson(res, 200, {
+          ok: true,
+          authenticated: lanAuth.isRequestAuthenticated(req, { lanEnabled }),
+          isLoopback: isDirectLoopbackRequest(req),
+          lanEnabled,
+          csrfToken,
+        });
+      }
+
+      // 0b. GET /api/auth/qr-login?ticket=...（一次性扫码票据消费并写 30 天 Cookie）
+      if (req.method === "GET" && pathname === "/api/auth/qr-login") {
+        const ticket = reqUrl.searchParams.get("ticket") || "";
+        if (lanAuth.consumeQrTicket(ticket)) {
+          res.writeHead(302, {
+            location: "/",
+            "set-cookie": lanAuth.issueSessionCookieHeader(),
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(302, {
+          location: "/?qr_error=expired",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end();
+        return;
+      }
+
+      // 0c. POST /api/auth/login（校验 CSRF、限流、口令）
+      if (req.method === "POST" && pathname === "/api/auth/login") {
+        const token = req.headers["x-workbench-csrf"];
+        if (!token || token !== csrfToken) {
+          logServerError(req, pathname, 403, "-", "csrf_invalid");
+          return sendJson(res, 403, { ok: false, error: "csrf_invalid" });
+        }
+        const clientIp = req.socket?.remoteAddress || "unknown";
+        const limit = lanAuth.checkLoginRateLimit(clientIp);
+        if (!limit.allowed) {
+          return sendJson(res, 429, {
+            ok: false,
+            error: "too_many_attempts",
+            message: "口令尝试次数过多，请 5 分钟后再试",
+            retryAfterSec: limit.retryAfterSec,
+          });
+        }
+        const body = await readJsonBody(req);
+        const inputCode = body?.accessCode ?? body?.code ?? "";
+        if (!lanAuth.verifyAccessCode(inputCode)) {
+          lanAuth.recordLoginFailure(clientIp);
+          const after = lanAuth.checkLoginRateLimit(clientIp);
+          if (!after.allowed) {
+            return sendJson(res, 429, {
+              ok: false,
+              error: "too_many_attempts",
+              message: "口令尝试次数过多，请 5 分钟后再试",
+              retryAfterSec: after.retryAfterSec,
+            });
+          }
+          return sendJson(res, 401, {
+            ok: false,
+            error: "invalid_access_code",
+            message: "访问口令不正确，请核对本机顶栏口令",
+          });
+        }
+        lanAuth.clearLoginFailures(clientIp);
+        return sendJson(
+          res,
+          200,
+          { ok: true, authenticated: true, csrfToken },
+          { "set-cookie": lanAuth.issueSessionCookieHeader() },
+        );
+      }
+
+      // 未登录外部请求一律拦截其余全部 /api/* 路由
+      if (pathname.startsWith("/api/") && !lanAuth.isRequestAuthenticated(req, { lanEnabled })) {
+        return sendJson(res, 401, {
+          ok: false,
+          error: "auth_required",
+          message: "请先验证局域网访问口令",
+        });
+      }
+
+      // 重置口令仅允许本机直连触发
+      if (req.method === "POST" && pathname === "/api/lan-info/rotate" && !isDirectLoopbackRequest(req)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: "loopback_only",
+          message: "仅允许在本机浏览器重置访问口令",
+        });
       }
 
       // 写操作强制校验 CSRF Token
@@ -465,6 +590,26 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 403, "-", "csrf_invalid");
           return sendJson(res, 403, { ok: false, error: "csrf_invalid" });
         }
+      }
+
+      // 0d. POST /api/auth/logout
+      if (req.method === "POST" && pathname === "/api/auth/logout") {
+        return sendJson(res, 200, { ok: true }, { "set-cookie": lanAuth.clearSessionCookieHeader() });
+      }
+
+      // 0e. GET /api/lan-info
+      if (req.method === "GET" && pathname === "/api/lan-info") {
+        return sendJson(res, 200, buildLanInfoPayload(req, reqUrl.searchParams.get("base") || ""));
+      }
+
+      // 0f. POST /api/lan-info/rotate（仅限本机直连）
+      if (req.method === "POST" && pathname === "/api/lan-info/rotate") {
+        const body = await readJsonBody(req);
+        const rotated = lanAuth.rotateAccessCode();
+        if (!rotated.ok) {
+          return sendJson(res, 400, rotated);
+        }
+        return sendJson(res, 200, buildLanInfoPayload(req, body?.base || ""));
       }
 
       // 1. GET /api/bootstrap
@@ -486,6 +631,8 @@ export function createWorkbenchServer({
           externalVolumeMounted: scanned.externalVolumeMounted,
           pmWorkspace: orcaBridge.pmWorkspace,
           remote: remoteProbe.getDefaultRemoteSummary(),
+          lanEnabled,
+          lanReachable: !isLoopbackHost(host),
           counts,
         });
       }
@@ -1054,6 +1201,11 @@ export function createWorkbenchServer({
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
           return streamFileWithRange(req, res, candidate);
         }
+        if (pathname === "/favicon.ico") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
         const fallbackIndex = path.join(webRoot, "index.html");
         if (fs.existsSync(fallbackIndex)) {
           return streamFileWithRange(req, res, fallbackIndex);
@@ -1115,7 +1267,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const port = Number(process.env.PORT || 18420);
   const app = createWorkbenchServer({ host, port });
   app.listen().then((addr) => {
-    console.log(`[video-workbench] listening on http://${addr.host}:${addr.port}`);
+    const modeNote = isLoopbackHost(addr.host) ? " (loopback only)" : ` (LAN enabled on ${addr.host}:${addr.port})`;
+    const displayHost = isLoopbackHost(addr.host) ? addr.host : "127.0.0.1";
+    console.log(`[video-workbench] listening on http://${displayHost}:${addr.port}${modeNote}`);
   }).catch((err) => {
     console.error(`[video-workbench] failed to start: ${err.message}`);
     process.exit(1);

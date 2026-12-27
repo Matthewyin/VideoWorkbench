@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { createWorkbenchServer } from "../server/index.mjs";
+import { buildLanEndpoints, getLocalHostnames } from "../server/lan-auth.mjs";
 
 function fixtureDir(prefix) {
   const root = process.env.WORKBENCH_TEST_LOCK_DIR || os.tmpdir();
@@ -1138,4 +1139,208 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   });
   assert.equal(okAfterRestart.status, 200, JSON.stringify(okAfterRestart.json));
   assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).lastRejectedGate, null);
+});
+
+test("局域网动态白名单、本机免密、口令/扫码 30 天免登、限流与重置吊销", async (t) => {
+  const tmp = fixtureDir("wb-lan-auth-");
+  const videoRoot = path.join(tmp, "video");
+  const dataDir = path.join(tmp, "data");
+  fs.mkdirSync(videoRoot, { recursive: true });
+  const { stubPath } = createFakeOrcaStub(tmp);
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevCode = process.env.WORKBENCH_ACCESS_CODE;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: videoRoot, kind: "video", external: false }]);
+  delete process.env.WORKBENCH_ACCESS_CODE;
+
+  // 非法外部监听地址仍必须拒绝
+  assert.throws(() => createWorkbenchServer({ dataDir, host: "203.0.113.99", port: 0, orcaBin: stubPath }));
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath, allowLan: true });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevCode === undefined) delete process.env.WORKBENCH_ACCESS_CODE;
+    else process.env.WORKBENCH_ACCESS_CODE = prevCode;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const endpoints = buildLanEndpoints(addr.port);
+  const { preferredMdns } = getLocalHostnames();
+  const lanIpEp = endpoints.find((ep) => ep.kind === "ipv4" && !ep.linkLocal);
+  const lanHost = lanIpEp ? new URL(lanIpEp.url).host : `localhost:${addr.port}`;
+  const mdnsHost = preferredMdns ? `${preferredMdns}:${addr.port}` : lanHost;
+
+  // 1. 陌生域名、畸形 Host 与带 %zone 的非白名单 Host 均不得抛 500；动态网卡 IP 与 .local 主机名通过白名单
+  const evilRes = await httpRequest(`${baseUrl}/api/auth/status`, { headers: { Host: `evil.example.com:${addr.port}` } });
+  assert.equal(evilRes.status, 403);
+  assert.equal(evilRes.json.error, "origin_forbidden");
+
+  const malformedHostRes = await httpRequest(`${baseUrl}/api/auth/status`, { headers: { Host: `bad host:${addr.port}` } });
+  assert.equal(malformedHostRes.status, 403);
+  assert.equal(malformedHostRes.json.error, "origin_forbidden");
+
+  const zoneHostRes = await httpRequest(`${baseUrl}/api/auth/status`, { headers: { Host: `[fe80::1%en0]:${addr.port}` } });
+  assert.ok([200, 403].includes(zoneHostRes.status), `unexpected status ${zoneHostRes.status} for %zone IPv6 Host`);
+  if (zoneHostRes.status === 403) assert.equal(zoneHostRes.json.error, "origin_forbidden");
+
+  const evilOriginRes = await httpRequest(`${baseUrl}/api/auth/status`, {
+    headers: { Host: `127.0.0.1:${addr.port}`, Origin: "http://evil.example.com" },
+  });
+  assert.equal(evilOriginRes.status, 403);
+
+  const mdnsStatus = await httpRequest(`${baseUrl}/api/auth/status`, { headers: { Host: mdnsHost } });
+  assert.equal(mdnsStatus.status, 200);
+  assert.equal(mdnsStatus.json.authenticated, false);
+  assert.equal(mdnsStatus.json.isLoopback, false);
+  assert.equal(mdnsStatus.json.lanEnabled, true);
+
+  const ipStatus = await httpRequest(`${baseUrl}/api/auth/status`, {
+    headers: { Host: lanHost, Origin: `http://${lanHost}` },
+  });
+  assert.equal(ipStatus.status, 200);
+  assert.equal(ipStatus.json.authenticated, false);
+
+  // 2. 本机 127.0.0.1 直连免密，且 lan-info 返回 accessCode、endpoints 与有效 SVG 二维码
+  const localBoot = await httpRequest(`${baseUrl}/api/bootstrap`);
+  assert.equal(localBoot.status, 200);
+  assert.equal(localBoot.json.lanEnabled, true);
+
+  const localLanInfo = await httpRequest(`${baseUrl}/api/lan-info`);
+  assert.equal(localLanInfo.status, 200);
+  assert.equal(localLanInfo.json.isLoopback, true);
+  assert.match(localLanInfo.json.accessCode, /^[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/);
+  assert.ok(Array.isArray(localLanInfo.json.endpoints) && localLanInfo.json.endpoints.length >= 1);
+  // endpoints 不得包含虚拟隧道网卡或 198.18.0.0/15 Fake-IP 地址
+  for (const ep of localLanInfo.json.endpoints) {
+    assert.equal(/^(utun|tun|tap|ppp|awdl|llw|gif|stf)/i.test(ep.iface || ""), false, `unexpected virtual iface: ${ep.iface}`);
+    const epHost = new URL(ep.url).hostname;
+    assert.equal(epHost.startsWith("198.18.") || epHost.startsWith("198.19."), false, `unexpected fake-ip endpoint: ${ep.url}`);
+  }
+  assert.match(localLanInfo.json.qrSvg, /^<svg[\s\S]*<path[\s\S]*<\/svg>$/);
+  assert.ok(localLanInfo.json.qrLoginUrl.includes("/api/auth/qr-login?ticket="));
+
+  // 持久化文件权限为 0600
+  const authFile = path.join(dataDir, "lan-auth.json");
+  assert.equal(fs.existsSync(authFile), true);
+  assert.equal(fs.statSync(authFile).mode & 0o777, 0o600);
+
+  // 伪造恶意 base 参数时绝不生成钓鱼二维码链接
+  const safeQrInfo = await httpRequest(`${baseUrl}/api/lan-info?base=${encodeURIComponent("http://evil.example.com:9999")}`);
+  assert.equal(safeQrInfo.status, 200);
+  assert.equal(safeQrInfo.json.qrLoginUrl.includes("evil.example.com"), false);
+
+  // 3. 外部请求未登录时：静态首页与 /api/auth/status 返回 200，其余 /api/* 返回 401 auth_required
+  const homeRes = await httpGet(`${baseUrl}/`, { Host: lanHost });
+  assert.equal(homeRes.status, 200);
+  for (const protectedPath of ["/api/bootstrap", "/api/projects", "/api/media?root=x&path=y", "/api/events", "/api/lan-info"]) {
+    const r = await httpRequest(`${baseUrl}${protectedPath}`, { headers: { Host: lanHost } });
+    assert.equal(r.status, 401, `expected 401 for ${protectedPath}`);
+    assert.equal(r.json.error, "auth_required");
+  }
+
+  // 4. 错误口令 401，连续第 8 次失败返回 429 too_many_attempts
+  const extHeaders = { Host: lanHost, "x-workbench-csrf": mdnsStatus.json.csrfToken };
+  for (let i = 1; i <= 7; i++) {
+    const bad = await httpRequest(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: extHeaders,
+      json: { accessCode: "BAD0-CODE-0000" },
+    });
+    assert.equal(bad.status, 401, `attempt ${i}`);
+    assert.equal(bad.json.error, "invalid_access_code");
+  }
+  const rateLimited = await httpRequest(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: extHeaders,
+    json: { accessCode: "BAD0-CODE-0000" },
+  });
+  assert.equal(rateLimited.status, 429);
+  assert.equal(rateLimited.json.error, "too_many_attempts");
+
+  // 5. 一次性扫码票据首次 302 签发 Cookie，第二次重放重定向 expired 且不再签发 Cookie
+  const qrUrl = new URL(localLanInfo.json.qrLoginUrl);
+  const qrFirst = await httpGet(`${baseUrl}${qrUrl.pathname}${qrUrl.search}`, { Host: mdnsHost });
+  assert.equal(qrFirst.status, 302);
+  assert.equal(qrFirst.headers.location, "/");
+  const qrSetCookie = String(qrFirst.headers["set-cookie"] || "");
+  assert.match(qrSetCookie, /wb_session=v1\./);
+  assert.match(qrSetCookie, /Max-Age=2592000/);
+  assert.match(qrSetCookie, /HttpOnly/);
+  assert.match(qrSetCookie, /SameSite=Lax/);
+  const qrCookiePair = qrSetCookie.split(";")[0];
+
+  const qrReplay = await httpGet(`${baseUrl}${qrUrl.pathname}${qrUrl.search}`, { Host: mdnsHost });
+  assert.equal(qrReplay.status, 302);
+  assert.equal(qrReplay.headers.location, "/?qr_error=expired");
+  assert.equal(qrReplay.headers["set-cookie"], undefined);
+
+  // 携扫码 Cookie 外部访问 /api/projects 返回 200；外部查 /api/lan-info 不泄露口令；调 rotate 返回 403
+  const extProjects = await httpRequest(`${baseUrl}/api/projects`, { headers: { Host: mdnsHost, Cookie: qrCookiePair } });
+  assert.equal(extProjects.status, 200);
+
+  const extLanInfo = await httpRequest(`${baseUrl}/api/lan-info`, { headers: { Host: mdnsHost, Cookie: qrCookiePair } });
+  assert.equal(extLanInfo.status, 200);
+  assert.equal(extLanInfo.json.isLoopback, false);
+  assert.equal("accessCode" in extLanInfo.json, false);
+  assert.equal("qrLoginUrl" in extLanInfo.json, false);
+  assert.equal("qrSvg" in extLanInfo.json, false);
+
+  const extRotate = await httpRequest(`${baseUrl}/api/lan-info/rotate`, {
+    method: "POST",
+    headers: { Host: mdnsHost, Cookie: qrCookiePair, "x-workbench-csrf": mdnsStatus.json.csrfToken },
+    json: {},
+  });
+  assert.equal(extRotate.status, 403);
+  assert.equal(extRotate.json.error, "loopback_only");
+
+  // 6. 另一实例测试正确口令（含小写无横线）登录 + 本机重置口令使旧 Cookie 立即失效
+  const tmp2 = fixtureDir("wb-lan-rotate-");
+  const app2 = createWorkbenchServer({ dataDir: tmp2, host: "127.0.0.1", port: 0, orcaBin: stubPath, allowLan: true });
+  const addr2 = await app2.listen();
+  const base2 = `http://127.0.0.1:${addr2.port}`;
+  try {
+    const info2 = (await httpRequest(`${base2}/api/lan-info`)).json;
+    const loweredCode = info2.accessCode.toLowerCase().replaceAll("-", "");
+    const status2 = (await httpRequest(`${base2}/api/auth/status`, { headers: { Host: `localhost:${addr2.port}` } })).json;
+    const loginOk = await httpRequest(`${base2}/api/auth/login`, {
+      method: "POST",
+      headers: {
+        Host: `localhost:${addr2.port}`,
+        "x-workbench-csrf": status2.csrfToken,
+        "x-forwarded-for": "192.0.2.55",
+      },
+      json: { accessCode: loweredCode },
+    });
+    assert.equal(loginOk.status, 200);
+    const cookie2 = String(loginOk.headers["set-cookie"] || "").split(";")[0];
+    assert.match(String(loginOk.headers["set-cookie"] || ""), /Max-Age=2592000/);
+
+    const okBeforeRotate = await httpRequest(`${base2}/api/projects`, {
+      headers: { Host: `localhost:${addr2.port}`, Cookie: cookie2, "x-forwarded-for": "192.0.2.55" },
+    });
+    assert.equal(okBeforeRotate.status, 200);
+
+    // 本机直连重置口令后，旧设备 Cookie 立即失效
+    const rotated = await httpRequest(`${base2}/api/lan-info/rotate`, {
+      method: "POST",
+      headers: { "x-workbench-csrf": app2.csrfToken },
+      json: {},
+    });
+    assert.equal(rotated.status, 200);
+    assert.notEqual(rotated.json.accessCode, info2.accessCode);
+
+    const revoked = await httpRequest(`${base2}/api/projects`, {
+      headers: { Host: `localhost:${addr2.port}`, Cookie: cookie2, "x-forwarded-for": "192.0.2.55" },
+    });
+    assert.equal(revoked.status, 401);
+    assert.equal(revoked.json.error, "auth_required");
+  } finally {
+    await app2.close();
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
 });

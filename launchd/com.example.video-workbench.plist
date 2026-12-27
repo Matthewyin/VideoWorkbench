@@ -14,6 +14,7 @@
   <string>/path/to/VideoWorkbench</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- 默认仅监听本机回环 127.0.0.1；改为 0.0.0.0 即可开启物理局域网动态网段安全访问（本机免密、外部设备口令/扫码 30 天免登） -->
     <key>HOST</key>
     <string>127.0.0.1</string>
     <key>PORT</key>

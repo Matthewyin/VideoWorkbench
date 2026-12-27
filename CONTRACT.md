@@ -73,10 +73,19 @@ Must be 100% compatible with `<HOME>/.agents/skills/scenic-history-video/scripts
 
 ## 2. Backend HTTP + Range + SSE API Contract (`server/index.mjs`)
 
-- Default bind: `127.0.0.1:18420` (`HOST=127.0.0.1`, `PORT=18420` env overrides; refuse non-loopback `HOST` unless `ALLOW_NON_LOCAL=1` is never supported — strictly loopback `127.0.0.1` / `::1` only).
+- Default bind: `127.0.0.1:18420` (`HOST=127.0.0.1`, `PORT=18420` env overrides). Allowed listen hosts: `127.0.0.1`, `::1`, `0.0.0.0`, `::`, or any live local interface address from `os.networkInterfaces()` (arbitrary external addresses are refused).
+- Dynamic Host/Origin & LAN Auth (`server/lan-auth.mjs` + `server/qr-svg.mjs`):
+  - When listening on loopback only (and `allowLan` is false): only `127.0.0.1`, `localhost`, and `::1` are allowed in `Host` / `Origin`.
+  - When `HOST=0.0.0.0` / `::` / non-loopback (or `allowLan: true`): `Host` / `Origin` dynamically allow live `os.networkInterfaces()` IPv4/IPv6 addresses (no restart required on subnet/DHCP changes), 30s-cached local hostnames (`os.hostname()` and macOS `scutil --get LocalHostName` with/without `.local`), and optional `WORKBENCH_ALLOWED_HOSTS`. Unknown domains still return `403 origin_forbidden`.
+  - Direct loopback bypass requires ALL three: socket `remoteAddress` is loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`), `Host` hostname is `127.0.0.1` / `localhost` / `::1`, and neither `x-forwarded-for` nor `forwarded` is present.
+  - Non-loopback requests require a valid HMAC-SHA256 signed `wb_session` cookie (30-day `Max-Age=2592000`, `HttpOnly`, `SameSite=Lax`, HMAC bound to `accessCode` stored in `<dataDir>/lan-auth.json` with mode `0o600` or overridden by `WORKBENCH_ACCESS_CODE`).
+  - Unauthenticated non-loopback requests are only allowed static shell files, `GET /sandbox/*`, `GET /api/auth/status`, `POST /api/auth/login` (rate-limited: 8 consecutive failures per 5 min per IP -> `429 too_many_attempts`), and `GET /api/auth/qr-login?ticket=...` (5-min single-use memory ticket). All other `/api/*` routes return `401 auth_required`.
+  - `GET /api/lan-info?base=<optional>` returns `endpoints`, `listenHost`, `lanReachable`, `lanEnabled`, `isLoopback`. Only direct loopback requests receive `accessCode`, `qrLoginUrl` (validated strictly against enumerated local endpoints), and zero-dependency SVG `qrSvg` (ISO/IEC 18004 Byte mode).
+  - `POST /api/lan-info/rotate` (direct loopback only, else `403 loopback_only`) rotates `accessCode`, clears unused QR tickets, and invalidates all previously issued `wb_session` cookies.
+  - `POST /api/auth/logout` clears `wb_session` cookie (`Max-Age=0`).
 - Security headers & CSRF:
   - `GET /api/bootstrap` returns `{ csrfToken, version, serverTime, storageRoots, externalVolumeMounted, remoteHost, activeProjectCount, needsYouCount }`.
-  - All mutating endpoints (`POST`, `PUT`, `DELETE`) verify `Origin` / `Host` is `127.0.0.1` or `localhost` AND require header `x-workbench-csrf: <csrfToken>` (returns `403` JSON `{ ok: false, error: "csrf_invalid" }` otherwise).
+  - All mutating endpoints (`POST`, `PUT`, `DELETE`) verify `Origin` / `Host` against the dynamic whitelist AND require header `x-workbench-csrf: <csrfToken>` (returns `403` JSON `{ ok: false, error: "csrf_invalid" }` otherwise).
 
 ### 2.1 Endpoints
 

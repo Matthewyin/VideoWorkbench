@@ -1,10 +1,17 @@
 // 制片台前端主入口：状态同步、顶栏控制、SSE 实时更新与键盘逐帧步进
 import {
+  apiAuthStatus,
+  apiAuthLogin,
+  apiAuthLogout,
+  apiLanInfo,
+  apiRotateLanCode,
   apiBootstrap,
   apiAgents,
   apiProjects,
   apiProjectDetail,
+  setAuthRequiredHandler,
   subscribeEvents,
+  copyText,
   escapeHtml,
   showToast,
   skillLabel,
@@ -38,6 +45,181 @@ const state = {
 };
 
 let refreshTimer = null;
+let sseUnsubscribe = null;
+let appDataStarted = false;
+let currentLanBase = '';
+let isAuthenticated = false;
+
+function stopRealtime() {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  if (sseUnsubscribe) {
+    sseUnsubscribe();
+    sseUnsubscribe = null;
+  }
+  appDataStarted = false;
+}
+
+function closeLanModal() {
+  document.getElementById('wbLanModal')?.classList.add('wb-hidden');
+}
+
+function showAuthGate({ expiredQr = false } = {}) {
+  isAuthenticated = false;
+  stopRealtime();
+  closeLanModal();
+  document.getElementById('wbApp')?.classList.add('wb-hidden');
+  document.getElementById('wbAuthGate')?.classList.remove('wb-hidden');
+  const warnEl = document.getElementById('authQrWarning');
+  if (warnEl) warnEl.classList.toggle('wb-hidden', !expiredQr);
+  const fbEl = document.getElementById('authFeedback');
+  if (fbEl) {
+    fbEl.textContent = '';
+    fbEl.classList.add('wb-hidden');
+    fbEl.classList.remove('is-error');
+  }
+  document.getElementById('authCodeInput')?.focus();
+}
+
+function renderLanModalContent(info) {
+  const body = document.getElementById('lanModalBody');
+  if (!body) return;
+
+  const endpoints = Array.isArray(info?.endpoints) ? info.endpoints : [];
+  currentLanBase = info?.selectedBaseUrl || currentLanBase || '';
+
+  const loopbackBanner = !info?.lanReachable
+    ? `<p class="wb-lan-notice is-warn">当前服务仅监听本机回环 (127.0.0.1)，外部设备暂不可连；以 HOST=0.0.0.0 启动后即可局域网访问。</p>`
+    : '';
+
+  const endpointsHtml = endpoints.length === 0
+    ? `<p class="wb-subtext">未检测到可用的局域网网卡地址，请检查 Wi-Fi 或有线网络连接。</p>`
+    : `<ul class="wb-lan-endpoints">
+        ${endpoints.map((ep) => `
+          <li class="wb-lan-endpoint-row">
+            <div class="wb-lan-endpoint-meta">
+              <span class="wb-lan-endpoint-label">${escapeHtml(ep.label)}</span>
+              <span class="wb-lan-endpoint-url">${escapeHtml(ep.url)}</span>
+            </div>
+            <button type="button" class="wb-btn-secondary" data-copy-url="${escapeHtml(ep.url)}">复制</button>
+          </li>
+        `).join('')}
+      </ul>
+      <p class="wb-subtext">提示：固定 .local 主机名地址在同一 Wi-Fi 下换路由器或网段变化后依然有效，建议外部设备收藏。</p>`;
+
+  let privilegeHtml = '';
+  if (info?.isLoopback) {
+    const selectOpts = endpoints.map((ep) => `
+      <option value="${escapeHtml(ep.url)}" ${ep.url === currentLanBase ? 'selected' : ''}>
+        ${escapeHtml(ep.label)} · ${escapeHtml(ep.url)}
+      </option>
+    `).join('');
+    const qrMarkup = typeof info.qrSvg === 'string' && info.qrSvg.startsWith('<svg')
+      ? `<div class="wb-lan-qr-box">${info.qrSvg}</div>`
+      : `<p class="wb-subtext">暂无可用的扫码地址。</p>`;
+    const ttlMin = Math.max(1, Math.round((Number(info.qrExpiresInSec) || 300) / 60));
+
+    privilegeHtml = `
+      <section class="wb-lan-section">
+        <h3 class="wb-h3">手机/平板扫码直连</h3>
+        <div class="wb-field">
+          <label for="lanQrBaseSelect">二维码目标地址</label>
+          <select class="wb-select wb-select-full" id="lanQrBaseSelect">${selectOpts}</select>
+        </div>
+        ${qrMarkup}
+        <p class="wb-subtext">单次扫码票据 ${ttlMin} 分钟内有效，用过即作废；扫码后该设备保持 30 天免登。</p>
+        <div class="wb-btn-row">
+          <button type="button" class="wb-btn-secondary" id="lanRefreshQrBtn">刷新二维码</button>
+        </div>
+      </section>
+
+      <section class="wb-lan-section">
+        <h3 class="wb-h3">外部设备访问口令</h3>
+        <div class="wb-lan-code-row">
+          <span class="wb-lan-code" id="lanAccessCodeText">${escapeHtml(info.accessCode || '')}</span>
+          <button type="button" class="wb-btn-secondary" id="lanCopyCodeBtn">复制口令</button>
+        </div>
+        ${info.envLocked
+          ? `<p class="wb-subtext">当前口令由环境变量 WORKBENCH_ACCESS_CODE 固定指定。</p>`
+          : `<div class="wb-btn-row">
+              <button type="button" class="wb-btn-danger" id="lanRotateCodeBtn">重置口令并吊销已登录设备</button>
+            </div>`}
+      </section>`;
+  } else {
+    privilegeHtml = `
+      <section class="wb-lan-section">
+        <p class="wb-lan-notice">当前设备已通过验证（30 天免登有效）。出于安全考虑，口令与二维码仅在本机屏幕显示。</p>
+        <div class="wb-btn-row">
+          <button type="button" class="wb-btn-danger" id="lanLogoutBtn">退出当前设备登录</button>
+        </div>
+      </section>`;
+  }
+
+  body.innerHTML = `
+    ${loopbackBanner}
+    <section class="wb-lan-section">
+      <h3 class="wb-h3">局域网访问地址</h3>
+      ${endpointsHtml}
+    </section>
+    ${privilegeHtml}
+  `;
+
+  body.querySelectorAll('[data-copy-url]').forEach((btn) => {
+    btn.addEventListener('click', () => copyText(btn.dataset.copyUrl, '访问地址'));
+  });
+  body.querySelector('#lanQrBaseSelect')?.addEventListener('change', (e) => {
+    currentLanBase = e.target.value;
+    loadLanModalData(currentLanBase);
+  });
+  body.querySelector('#lanRefreshQrBtn')?.addEventListener('click', () => {
+    loadLanModalData(currentLanBase);
+  });
+  body.querySelector('#lanCopyCodeBtn')?.addEventListener('click', () => {
+    copyText(info?.accessCode || '', '访问口令');
+  });
+  body.querySelector('#lanRotateCodeBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const updated = await apiRotateLanCode(currentLanBase);
+      renderLanModalContent(updated);
+      showToast('已重置口令，旧设备需重新验证', 'ok');
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`重置口令失败：${err.message}`, 'error');
+    }
+  });
+  body.querySelector('#lanLogoutBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await apiAuthLogout();
+      showToast('已退出当前设备登录', 'ok');
+      showAuthGate({ expiredQr: false });
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`退出登录失败：${err.message}`, 'error');
+    }
+  });
+}
+
+async function loadLanModalData(base = '') {
+  const body = document.getElementById('lanModalBody');
+  if (body) body.innerHTML = `<p class="wb-subtext">正在读取本机局域网地址...</p>`;
+  try {
+    const info = await apiLanInfo(base);
+    renderLanModalContent(info);
+  } catch (err) {
+    if (body) body.innerHTML = `<p class="wb-feedback is-error">加载局域网信息失败：${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function openLanModal() {
+  document.getElementById('wbLanModal')?.classList.remove('wb-hidden');
+  loadLanModalData(currentLanBase);
+}
 
 function renderTopbar() {
   const select = document.getElementById('filmSelect');
@@ -295,13 +477,60 @@ function bindGlobalEvents() {
     });
   });
 
-  // 键盘 ← / → 精确按当前项目 FPS 逐帧步进
+  document.getElementById('lanAccessBtn')?.addEventListener('click', openLanModal);
+  document.getElementById('lanModalCloseBtn')?.addEventListener('click', closeLanModal);
+  document.getElementById('wbLanModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'wbLanModal') closeLanModal();
+  });
+
+  document.getElementById('authToggleVisBtn')?.addEventListener('click', (e) => {
+    const input = document.getElementById('authCodeInput');
+    if (!input) return;
+    const isPassword = input.type === 'password';
+    input.type = isPassword ? 'text' : 'password';
+    e.currentTarget.textContent = isPassword ? '隐藏' : '显示';
+    e.currentTarget.setAttribute('aria-pressed', String(isPassword));
+  });
+
+  document.getElementById('authLoginForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('authCodeInput');
+    const submitBtn = document.getElementById('authSubmitBtn');
+    const fbEl = document.getElementById('authFeedback');
+    const code = (input?.value || '').trim();
+    if (!code) return;
+    if (submitBtn) submitBtn.disabled = true;
+    if (fbEl) {
+      fbEl.textContent = '';
+      fbEl.classList.add('wb-hidden');
+      fbEl.classList.remove('is-error');
+    }
+    try {
+      await apiAuthLogin(code);
+      if (input) input.value = '';
+      await enterAuthenticatedApp();
+    } catch (err) {
+      if (fbEl) {
+        fbEl.textContent = err.message || '验证失败，请重试';
+        fbEl.classList.remove('wb-hidden');
+        fbEl.classList.add('is-error');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  // 键盘 Escape 关闭弹窗，← / → 精确按当前项目 FPS 逐帧步进
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeLanModal();
+      return;
+    }
     const tag = e.target?.tagName?.toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
       return;
     }
-    if (state.mode !== 'cockpit') return;
+    if (!isAuthenticated || state.mode !== 'cockpit') return;
     const fps = Number(state.activeDetail?.profiles?.[state.aspect]?.canvas?.fps || state.activeDetail?.canvas?.fps) || (state.activeDetail?.skill === 'cooking-process-video' ? 24 : 30);
     if (e.key === 'ArrowLeft') {
       if (stepVideoByFrame(-1, fps)) e.preventDefault();
@@ -311,13 +540,24 @@ function bindGlobalEvents() {
   });
 }
 
-async function init() {
-  bindGlobalEvents();
+async function enterAuthenticatedApp() {
+  isAuthenticated = true;
+  document.getElementById('wbAuthGate')?.classList.add('wb-hidden');
+  document.getElementById('wbApp')?.classList.remove('wb-hidden');
+  if (appDataStarted) return;
+  appDataStarted = true;
+
   await refreshAll();
+  if (!isAuthenticated) return;
   // 后台异步探测可用 Agent 宿主与模型，不阻塞首屏
   loadAgents(false);
+
+  if (sseUnsubscribe) {
+    sseUnsubscribe();
+    sseUnsubscribe = null;
+  }
   let snapshotSeen = false;
-  subscribeEvents({
+  sseUnsubscribe = subscribeEvents({
     onSnapshot: (data) => {
       if (data?.externalVolumeMounted != null) {
         state.externalVolumeMounted = data.externalVolumeMounted;
@@ -348,6 +588,39 @@ async function init() {
       }
     },
   });
+}
+
+async function init() {
+  setAuthRequiredHandler(() => {
+    if (isAuthenticated) {
+      showAuthGate({ expiredQr: false });
+      showToast('访问口令已失效，请重新验证', 'error');
+    }
+  });
+  bindGlobalEvents();
+
+  const params = new URLSearchParams(window.location.search);
+  const expiredQr = params.get('qr_error') === 'expired';
+  if (expiredQr) {
+    params.delete('qr_error');
+    const qs = params.toString();
+    const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+  }
+
+  try {
+    const auth = await apiAuthStatus();
+    if (!auth.authenticated) {
+      showAuthGate({ expiredQr });
+      return;
+    }
+  } catch (err) {
+    showAuthGate({ expiredQr });
+    showToast(`读取认证状态失败：${err.message}`, 'error');
+    return;
+  }
+
+  await enterAuthenticatedApp();
 }
 
 init();

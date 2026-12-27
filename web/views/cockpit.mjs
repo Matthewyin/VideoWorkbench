@@ -83,6 +83,27 @@ function canonicalApproveFallback(scope) {
   return '同意按此版继续';
 }
 
+function gateNotePlaceholder(kind, isCustom) {
+  if (kind === 'provider_selection') {
+    return isCustom
+      ? '请在此填写自定义模型与强度方案（必填，如：执笔用 neon high，审核用 astra 6.3 low）'
+      : '补充说明（选填）；若选「自定义指定」或「打回返修」则必填';
+  }
+  if (kind === 'route_selection') {
+    return isCustom
+      ? '请在此填写自定义创作路线或讲法要求（必填）'
+      : '补充说明（选填）；若选「自定义指定」或「打回返修」则必填';
+  }
+  return '如需打回返修，在此填写镜号或修改要求（打回必填）';
+}
+
+function gateApproveLabel(kind, isCustom) {
+  if (isCustom) return '按自定义指定确认推进';
+  if (kind === 'provider_selection') return '批准所选跨厂商模型组合';
+  if (kind === 'route_selection') return '确认所选创作路线';
+  return '';
+}
+
 function renderGatePanel(project, gate) {
   if (project?.readOnlyLegacy && !gate) {
     return `
@@ -105,33 +126,48 @@ function renderGatePanel(project, gate) {
   let customControls = '';
   const canonicalText = gate.canonicalApproveText || canonicalApproveFallback(gate.scope);
   let approveBtnLabel = canonicalText;
+  let defaultCustom = false;
 
-  if (gate.kind === 'provider_selection' && Array.isArray(gate.candidateModels)) {
+  if (gate.kind === 'provider_selection') {
+    const models = Array.isArray(gate.candidateModels) ? gate.candidateModels : [];
+    defaultCustom = models.length === 0;
     customControls = `
       <div style="margin:10px 0;">
-        ${gate.candidateModels.map((m, i) => `
+        ${models.map((m, i) => `
           <label class="wb-radio-option">
             <input type="radio" name="wbGateModel" value="${i}" ${i === 0 ? 'checked' : ''}>
             <strong>${escapeHtml(m.agent || '')} · ${escapeHtml(m.model || '')}</strong>
             <div class="wb-subtext">${escapeHtml(m.providerFamily || 'other')} · 强度 ${escapeHtml(m.effort || 'default')}${m.costHint ? ` · ${escapeHtml(m.costHint)}` : ''}</div>
           </label>
         `).join('')}
+        <label class="wb-radio-option">
+          <input type="radio" name="wbGateModel" value="__custom__" ${defaultCustom ? 'checked' : ''}>
+          <strong>自定义指定</strong>
+          <div class="wb-subtext">不采用上方预设组合，按下方输入框填写的方案执行</div>
+        </label>
       </div>
     `;
-    approveBtnLabel = '批准所选跨厂商模型组合';
-  } else if (gate.kind === 'route_selection' && Array.isArray(gate.routeOptions)) {
+    approveBtnLabel = gateApproveLabel(gate.kind, defaultCustom);
+  } else if (gate.kind === 'route_selection') {
+    const routes = Array.isArray(gate.routeOptions) ? gate.routeOptions : [];
+    defaultCustom = routes.length === 0;
     customControls = `
       <div style="margin:10px 0;">
-        ${gate.routeOptions.map((opt, i) => `
+        ${routes.map((opt, i) => `
           <label class="wb-radio-option">
             <input type="radio" name="wbGateRoute" value="${escapeHtml(opt.id || opt.value || String(i))}" ${i === 0 ? 'checked' : ''}>
             <strong>${escapeHtml(opt.title || opt.label || `路线 ${i + 1}`)}</strong>
             <div class="wb-subtext">${escapeHtml(opt.summary || opt.description || '')}</div>
           </label>
         `).join('')}
+        <label class="wb-radio-option">
+          <input type="radio" name="wbGateRoute" value="__custom__" ${defaultCustom ? 'checked' : ''}>
+          <strong>自定义指定</strong>
+          <div class="wb-subtext">不采用上方预设路线，按下方输入框填写的方向执行</div>
+        </label>
       </div>
     `;
-    approveBtnLabel = '确认所选创作路线';
+    approveBtnLabel = gateApproveLabel(gate.kind, defaultCustom);
   } else if (gate.kind === 'external_qr') {
     customControls = gate.qrImageUrl
       ? `<img class="wb-qr-img" src="${escapeHtml(gate.qrImageUrl)}" alt="扫码预览二维码">`
@@ -141,6 +177,8 @@ function renderGatePanel(project, gate) {
     customControls = `<p class="wb-subtext" style="margin:8px 0;">任务空间：${escapeHtml(gate.taskSpaceName || 'ego-browser')}。请在桌面浏览器完成扫码或人机验证后点击接力恢复。</p>`;
     approveBtnLabel = '已完成登录验证，继续回读';
   }
+
+  const notePlaceholder = gateNotePlaceholder(gate.kind, defaultCustom);
 
   const artifactsText = Array.isArray(gate.artifacts)
     ? gate.artifacts
@@ -159,7 +197,7 @@ function renderGatePanel(project, gate) {
       <p class="wb-subtext">${escapeHtml(gate.description || '确认后将通过 wb_sign.py 原子写入签名凭证并唤醒专属 Orca 会话继续推进。')}</p>
       ${artifactsLine}
       ${customControls}
-      <textarea class="wb-textarea" id="gateNote" placeholder="如需打回返修，在此填写镜号或修改要求（打回必填）"></textarea>
+      <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}"></textarea>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
       <div class="wb-btn-row">
         <button type="button" class="wb-btn-danger" id="gateRejectBtn" style="flex:1;">打回返修</button>
@@ -509,28 +547,76 @@ export function renderCockpit(container, project, uiState, callbacks) {
     if (type === 'warn') fbEl.classList.add('is-warn');
   };
 
+  const clearGateFb = (onlyWarn = false) => {
+    if (!fbEl) return;
+    if (onlyWarn && !fbEl.classList.contains('is-warn')) return;
+    fbEl.textContent = '';
+    fbEl.classList.add('wb-hidden');
+    fbEl.classList.remove('is-warn', 'is-error');
+  };
+
+  if (activeGate && (activeGate.kind === 'provider_selection' || activeGate.kind === 'route_selection')) {
+    const radioName = activeGate.kind === 'provider_selection' ? 'wbGateModel' : 'wbGateRoute';
+    container.querySelectorAll(`input[name="${radioName}"]`).forEach((radio) => {
+      radio.addEventListener('change', () => {
+        const isCustom = radio.value === '__custom__';
+        if (approveBtn) approveBtn.textContent = gateApproveLabel(activeGate.kind, isCustom);
+        if (noteInput) noteInput.placeholder = gateNotePlaceholder(activeGate.kind, isCustom);
+        // 切换任一单选项时都清除旧警告或错误提示，避免残留上一选项的状态反馈
+        clearGateFb(false);
+        if (isCustom) {
+          noteInput?.focus();
+        }
+      });
+    });
+    noteInput?.addEventListener('input', () => {
+      if (noteInput.value.trim()) clearGateFb(true);
+    });
+  }
+
   if (approveBtn && activeGate) {
     approveBtn.addEventListener('click', async () => {
-      approveBtn.disabled = true;
+      const note = noteInput?.value?.trim() || '';
       const payload = {
         gateId: activeGate.gateId,
         scope: activeGate.scope,
-        note: noteInput?.value?.trim() || '',
+        note,
         signature: activeGate.signature,
       };
       if (activeGate.kind === 'provider_selection') {
-        const pickedIdx = Number(container.querySelector('input[name="wbGateModel"]:checked')?.value || 0);
+        const pickedVal = container.querySelector('input[name="wbGateModel"]:checked')?.value || '__custom__';
         payload.action = 'select_option';
-        payload.selectedModel = activeGate.candidateModels?.[pickedIdx];
+        if (pickedVal === '__custom__') {
+          if (!note) {
+            showGateFb('选择「自定义指定」时请先在输入框填写具体方案', 'warn');
+            noteInput?.focus();
+            return;
+          }
+          // 自定义模式不附带预设模型字段，避免向会话投递冲突指令
+          payload.customMode = true;
+        } else {
+          payload.selectedModel = activeGate.candidateModels?.[Number(pickedVal)];
+        }
       } else if (activeGate.kind === 'route_selection') {
+        const pickedVal = container.querySelector('input[name="wbGateRoute"]:checked')?.value || '__custom__';
         payload.action = 'select_option';
-        payload.selectedOption = container.querySelector('input[name="wbGateRoute"]:checked')?.value || '';
+        if (pickedVal === '__custom__') {
+          if (!note) {
+            showGateFb('选择「自定义指定」时请先在输入框填写具体方案', 'warn');
+            noteInput?.focus();
+            return;
+          }
+          payload.customMode = true;
+        } else {
+          payload.selectedOption = pickedVal;
+        }
       } else if (activeGate.kind === 'browser_handoff') {
         payload.action = 'resume_handoff';
       } else {
         payload.action = 'approve';
         payload.decisionText = activeGate.canonicalApproveText || canonicalApproveFallback(activeGate.scope);
       }
+      approveBtn.disabled = true;
       try {
         await apiDecideGate(project.slug, payload);
         showGateFb('已完成落签并通知专属会话推进下一步', 'ok');

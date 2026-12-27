@@ -794,3 +794,160 @@ if (args[0] === "worktree" && args[1] === "ps") {
   assert.equal(dupRes.json.error, "project_already_exists");
   assert.match(dupRes.json.message, /已存在/);
 });
+
+test("选型门禁「自定义指定」校验、消息防冲突与落盘闭环", async (t) => {
+  const tmp = fixtureDir("wb-custom-gate-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+  const failSendFlag = path.join(binDir, "fail-send");
+  const patchedStub = fs.readFileSync(stubPath, "utf8").replace(
+    'else if (args[0] === "agent" && args[1] === "send") {',
+    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "orca_send_down" })); process.exit(1); }`,
+  );
+  fs.writeFileSync(stubPath, patchedStub, { mode: 0o755 });
+  const projDir = path.join(travelRoot, "projects", "custom-site");
+  const providerGate = {
+    gateId: "gate-custom-provider",
+    kind: "provider_selection",
+    scope: "step1-provider",
+    candidateModels: [
+      { agent: "antigravity", model: "preset-should-be-ignored", providerFamily: "google", effort: "high" },
+    ],
+  };
+  writeJson(path.join(projDir, "render-manifest.json"), { schema: 1, profile: "scenic", chunks: [] });
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "custom-site",
+    title: "自定义选型测试片",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: "orca_session_id:22222222-3333-4444-5555-666666666666", pmChatId: "22222222-3333-4444-5555-666666666666" },
+    pendingGate: providerGate,
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevOrca = process.env.WORKBENCH_ORCA_BIN;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: true }]);
+  process.env.WORKBENCH_ORCA_BIN = stubPath;
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevOrca === undefined) delete process.env.WORKBENCH_ORCA_BIN;
+    else process.env.WORKBENCH_ORCA_BIN = prevOrca;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. customMode=true 且 note 为空白时返回 400 并保留 pendingGate
+  const emptyCustom = await httpRequest(`${baseUrl}/api/projects/custom-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: providerGate.gateId, scope: "step1-provider", action: "select_option", customMode: true, note: "   " },
+  });
+  assert.equal(emptyCustom.status, 400);
+  assert.equal(emptyCustom.json.error, "custom_note_required");
+  assert.ok(emptyCustom.json.message);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate.scope, "step1-provider");
+
+  // 1b. orca agent send 失败时返回 502 且 pendingGate 保持原样未丢失
+  fs.writeFileSync(failSendFlag, "1");
+  const failSendCustom = await httpRequest(`${baseUrl}/api/projects/custom-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: providerGate.gateId, scope: "step1-provider", action: "select_option", customMode: true, note: "投递失败保留门禁测试" },
+  });
+  assert.equal(failSendCustom.status, 502);
+  assert.equal(failSendCustom.json.ok, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, providerGate);
+  assert.equal(fs.existsSync(path.join(projDir, "DECISIONS.md")), false);
+  fs.unlinkSync(failSendFlag);
+
+  // 2. customMode=true 且同时传入预设 selectedModel 时忽略预设字段，精确投递自定义消息并清空 pendingGate
+  const customNote = "执笔使用 neon high，审核使用 astra 6.3 low";
+  const okCustom = await httpRequest(`${baseUrl}/api/projects/custom-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: {
+      gateId: providerGate.gateId,
+      scope: "step1-provider",
+      action: "select_option",
+      customMode: true,
+      selectedModel: { agent: "antigravity", model: "preset-should-be-ignored" },
+      note: customNote,
+    },
+  });
+  assert.equal(okCustom.status, 200, JSON.stringify(okCustom.json));
+  assert.equal(okCustom.json.sentToSession, true);
+
+  const sendCalls = fs.readFileSync(logFile, "utf8").trim().split("\n")
+    .map((l) => JSON.parse(l).args)
+    .filter((a) => a[0] === "agent" && a[1] === "send");
+  const lastProviderMsg = sendCalls.at(-1)[3];
+  assert.equal(lastProviderMsg, `【自定义指定 · step1-provider】${customNote}`);
+  assert.equal(lastProviderMsg.includes("preset-should-be-ignored"), false);
+
+  const decisionsAfterProvider = fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8");
+  assert.ok(decisionsAfterProvider.includes(`【自定义指定 · step1-provider】${customNote}`));
+  assert.ok(decisionsAfterProvider.includes("| custom |"));
+  assert.equal(decisionsAfterProvider.includes("preset-should-be-ignored"), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, null);
+
+  // 3. route_selection 仅传 selectedOption: "__custom__"（不显式传 customMode）同样走自定义校验与分支
+  const routeGate = {
+    gateId: "gate-custom-route",
+    kind: "route_selection",
+    scope: "step1-route",
+    routeOptions: [{ id: "route-a", title: "预设路线A", summary: "常规讲法" }],
+  };
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "custom-site",
+    title: "自定义选型测试片",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: "orca_session_id:22222222-3333-4444-5555-666666666666", pmChatId: "22222222-3333-4444-5555-666666666666" },
+    pendingGate: routeGate,
+  });
+  await httpGet(`${baseUrl}/api/projects?refresh=1`);
+
+  const emptyRouteCustom = await httpRequest(`${baseUrl}/api/projects/custom-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: routeGate.gateId, scope: "step1-route", action: "select_option", selectedOption: "__custom__", note: "" },
+  });
+  assert.equal(emptyRouteCustom.status, 400);
+  assert.equal(emptyRouteCustom.json.error, "custom_note_required");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate.scope, "step1-route");
+
+  const routeNote = "从空间结构切入，重点讲声音共振";
+  const okRouteCustom = await httpRequest(`${baseUrl}/api/projects/custom-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: routeGate.gateId, scope: "step1-route", action: "select_option", selectedOption: "__custom__", note: routeNote },
+  });
+  assert.equal(okRouteCustom.status, 200, JSON.stringify(okRouteCustom.json));
+  const sendCallsAfterRoute = fs.readFileSync(logFile, "utf8").trim().split("\n")
+    .map((l) => JSON.parse(l).args)
+    .filter((a) => a[0] === "agent" && a[1] === "send");
+  const lastRouteMsg = sendCallsAfterRoute.at(-1)[3];
+  assert.equal(lastRouteMsg, `【自定义指定 · step1-route】${routeNote}`);
+  assert.equal(lastRouteMsg.includes("__custom__"), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, null);
+
+  const selectEvents = fs.readFileSync(path.join(projDir, ".workbench", "events.jsonl"), "utf8")
+    .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .filter((ev) => ev.kind === "select_option");
+  assert.equal(selectEvents.length, 2);
+  assert.ok(selectEvents.every((ev) => ev.payload?.customMode === true));
+  assert.equal("selectedModel" in selectEvents[0].payload, false);
+  assert.equal("selectedOption" in selectEvents[1].payload, false);
+});

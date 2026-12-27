@@ -69,6 +69,8 @@ const ERROR_MESSAGES = {
   legacy_project_read_only: '历史旧片为只读档案，不允许直接修改',
   session_not_bound: '该项目尚未绑定专属 Orca 会话',
   project_not_found: '未找到对应项目',
+  custom_note_required: '选择「自定义指定」时请先在输入框填写具体方案',
+  reject_note_required: '打回返修必须填写镜号或具体修改意见',
 };
 
 function formatApiError(data, status) {

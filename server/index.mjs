@@ -738,23 +738,46 @@ export function createWorkbenchServer({
         }
 
         if (action === "select_option" || action === "resume_handoff") {
-          const msg =
-            action === "select_option"
+          const isCustom = action === "select_option" && Boolean(body.customMode === true || selectedOption === "__custom__");
+          const cleanNote = String(note || "").trim();
+          if (isCustom && !cleanNote) {
+            logServerError(req, pathname, 400, slug, "custom_note_required");
+            return sendJson(res, 400, {
+              ok: false,
+              error: "custom_note_required",
+              message: "选择「自定义指定」时请先在输入框填写具体方案",
+            });
+          }
+          // 自定义模式强制忽略任何预设模型或选项字段，避免指令冲突
+          const msg = isCustom
+            ? `【自定义指定 · ${scope}】${cleanNote}`
+            : action === "select_option"
               ? `【选择确认 · ${scope}】${selectedOption || ""} ${selectedModel ? JSON.stringify(selectedModel) : ""} ${note || ""}`.trim()
               : `【已完成接力 · ${scope}】继续执行。${note || ""}`.trim();
+          let sendRes = null;
+          if (sessionId) {
+            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+            if (!sendRes.ok) {
+              const errMsg = sendRes.error || "orca_send_failed";
+              logServerError(req, pathname, 502, slug, errMsg);
+              return sendJson(res, 502, { ok: false, error: errMsg });
+            }
+          }
           appendDecisionRow(projectDir, {
             scope,
             decision: msg,
             decider: "user (workbench)",
-            note: selectedOption || "",
+            note: isCustom ? "custom" : (selectedOption || ""),
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
             await gateSigner.patchState(projectDir, { pendingGate: null });
-            await gateSigner.recordEvent(projectDir, action, { scope, selectedOption, selectedModel, note });
-          }
-          let sendRes = null;
-          if (sessionId) {
-            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+            await gateSigner.recordEvent(
+              projectDir,
+              action,
+              isCustom
+                ? { scope, customMode: true, note: cleanNote }
+                : { scope, selectedOption, selectedModel, note },
+            );
           }
           scheduleRefreshBroadcast(action);
           return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });

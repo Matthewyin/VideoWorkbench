@@ -1,0 +1,964 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { matrixDefaults } from "../web/matrix.mjs";
+import { openWorkbenchDb } from "./db.mjs";
+import { createGateSigner } from "./gate-signer.mjs";
+import { createOrcaBridge } from "./orca-bridge.mjs";
+import { createRemoteProbe } from "./remote-probe.mjs";
+import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects } from "./scanner.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".srt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".wasm": "application/wasm",
+};
+
+const FORBIDDEN_MEDIA_RE = /(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|(?:回执|receipt|drafts?)(?:[-_][^/]*)?\.json$|\.key$|\.pem$)/i;
+
+function isLoopbackHost(host) {
+  return host === "127.0.0.1" || host === "::1";
+}
+
+function isAllowedHostHeader(headerVal = "") {
+  const host = String(headerVal).split(":")[0].toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "";
+}
+
+function isAllowedOrigin(origin = "") {
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req, limitBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > limitBytes) {
+      throw new Error("payload_too_large");
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function toAsciiPinyin(text = "") {
+  if (!/[\u4e00-\u9fff]/.test(text)) return text;
+  try {
+    const py = [
+      "import ctypes, ctypes.util, sys",
+      "cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library('CoreFoundation'))",
+      "cf.CFStringCreateWithCString.restype = ctypes.c_void_p",
+      "cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]",
+      "cf.CFStringCreateMutableCopy.restype = ctypes.c_void_p",
+      "cf.CFStringCreateMutableCopy.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]",
+      "cf.CFStringTransform.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]",
+      "cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]",
+      "raw = sys.argv[1].encode('utf-8')",
+      "s = cf.CFStringCreateWithCString(None, raw, 0x08000100)",
+      "m = cf.CFStringCreateMutableCopy(None, 0, s)",
+      "t = cf.CFStringCreateWithCString(None, b'Any-Latin; Latin-ASCII', 0x08000100)",
+      "cf.CFStringTransform(m, None, t, False)",
+      "buf = ctypes.create_string_buffer(max(512, len(raw) * 4))",
+      "cf.CFStringGetCString(m, buf, len(buf), 0x08000100)",
+      "print(buf.value.decode('utf-8', 'ignore'))",
+    ].join("; ");
+    return execFileSync("python3", ["-c", py, String(text).slice(0, 80)], {
+      encoding: "utf8",
+      timeout: 3000,
+    }).trim();
+  } catch {
+    return text;
+  }
+}
+
+function slugify(input = "") {
+  const cleaned = String(input || "")
+    .trim()
+    .replace(/[，。！？、；：""''（）【】《》].*$/u, "")
+    .replace(/^(请帮我|帮我|开始)?(制作|拍摄|做一期|做个|做)/u, "")
+    .replace(/(科普视频|短视频|拆解视频|视频)$/u, "")
+    .trim();
+  const ascii = toAsciiPinyin(cleaned || input);
+  const s = String(ascii || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+  return s || `proj-${Date.now().toString(36)}`;
+}
+
+function isSubPath(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isPathForbidden(relPath) {
+  const normalized = String(relPath || "").replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  if (segments.some((s) => s === "..")) return true;
+  if (segments.some((s) => FORBIDDEN_MEDIA_RE.test(s))) return true;
+  return FORBIDDEN_MEDIA_RE.test(normalized);
+}
+
+function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      sendJson(res, 404, { ok: false, error: "not_found" });
+      return;
+    }
+  } catch {
+    sendJson(res, 404, { ok: false, error: "not_found" });
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+  const total = stat.size;
+  const range = req.headers.range;
+
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+    if (!m) {
+      res.writeHead(416, { "content-range": `bytes */${total}` });
+      res.end();
+      return;
+    }
+    const start = m[1] ? Number(m[1]) : 0;
+    const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      res.writeHead(416, { "content-range": `bytes */${total}` });
+      res.end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      "content-type": contentType,
+      "content-length": chunkSize,
+      "content-range": `bytes ${start}-${end}/${total}`,
+      "accept-ranges": "bytes",
+      "x-content-type-options": "nosniff",
+      ...extraHeaders,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    "content-type": contentType,
+    "content-length": total,
+    "accept-ranges": "bytes",
+    "x-content-type-options": "nosniff",
+    ...extraHeaders,
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function appendDecisionRow(projectDir, { scope, decision, decider, note = "" }) {
+  const decPath = path.join(projectDir, "DECISIONS.md");
+  const dateStr = new Date().toISOString().slice(0, 10);
+  if (!fs.existsSync(decPath)) {
+    fs.writeFileSync(
+      decPath,
+      "# 制作决策记录\n\n| 日期 / 编号 | 适用范围及版本 | 决定和理由 | 决定人 / 原始依据 | 被替代项 | 受影响镜头、文件与复核范围 |\n| --- | --- | --- | --- | --- | --- |\n",
+      "utf8",
+    );
+  }
+  const safeCell = (s) => String(s || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  const line = `| ${dateStr} | ${safeCell(scope)} | ${safeCell(decision)} | ${safeCell(decider)} | 无 | ${safeCell(note)} |\n`;
+  fs.appendFileSync(decPath, line, "utf8");
+}
+
+function buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot = REPO_ROOT, hostId, options = {} }) {
+  const prefix = hostId === "codex" ? "$" : "/";
+  const parts = [`${prefix}${skill}`, `项目 slug: ${slug}`];
+  if (projectPath) {
+    parts.push(`项目目录: ${projectPath}`);
+  }
+  if (options.supplementForLegacySlug) {
+    parts.push(`这是对历史旧片 ${options.supplementForLegacySlug} 的独立单补任务（${options.supplementKind || "archival"}），严禁修改旧片主目录。`);
+  }
+  if (options.tier) parts.push(`档位: ${options.tier}`);
+  if (options.voiceMode) parts.push(`声音路线: ${options.voiceMode}`);
+  if (options.aspect) parts.push(options.aspect === "dual" ? "16:9 与 9:16 双画幅同出，每幅交无水印和水印版" : `画幅 ${options.aspect}`);
+  if (!options.supplementForLegacySlug) {
+    const scenic = skill === "scenic-history-video";
+    if (scenic) parts.push("老照片短片同画幅交付，每版不超过 60 秒");
+    if (skill === "cooking-process-video" && options.aspect === "dual") parts.push("双画幅预算 ×2，付款前单独确认");
+    const channels = {
+      wechatArticle: "公众号口播长文 news", xhsTopic: "小红书 3:4 主题图文",
+      ...(scenic ? { wechatPhotos: "公众号 9:16 装裱贴图 newspic", xhsArchival: "小红书 3:4 老照片图文" } : {}),
+      youtube: "YouTube Studio 水印版中英双语草稿",
+    };
+    for (const [key, label] of Object.entries(channels)) parts.push(`${options[key] ? "启用" : "关闭"}${label}`);
+    parts.push("仅存草稿，禁止发布");
+  }
+  if (options.architecture) parts.push("启用 --architecture");
+  if (options.with3d) parts.push("启用 --with-3d");
+  if (options.minitool) parts.push("启用 Step 6.5 小红书互动小工具");
+  if (options.supplementKind === "minitool" && options.supplementForLegacySlug) {
+    parts.push(`展品 slug 为 ${options.supplementForLegacySlug}，先在 ${stateDir}/source 制作，通过审核后使用 shared/register-exhibit.mjs 注册到 ${projectPath}。禁止在展品目录创建 .workbench 或其他非交付文件。`);
+  }
+  const wbGuide = stateDir
+    ? `\n\n【制片台联动要求】工作台已在 ${stateDir}/.workbench/state.json 建立旁路跟踪：阶段推进、派发子 Agent 或挂起人工门禁时，请调用 \`python3 ${path.join(repoRoot, "scripts/wb_state.py")} patch --project "${stateDir}" --json '...'\` 同步实时进度与待拍板门禁；主人确认引擎门禁落签时共用 \`python3 ${path.join(repoRoot, "scripts/wb_sign.py")}\`。`
+    : "";
+  return `${parts.join("；")}\n\n需求：${brief}${wbGuide}`;
+}
+
+export function createWorkbenchServer({
+  repoRoot = REPO_ROOT,
+  dataDir = process.env.WORKBENCH_DATA_DIR || path.join(REPO_ROOT, ".data"),
+  host = process.env.HOST || "127.0.0.1",
+  port = Number(process.env.PORT || 18420),
+  orcaBin = process.env.WORKBENCH_ORCA_BIN || process.env.ORCA_CLI_COMMAND || "orca",
+} = {}) {
+  if (!isLoopbackHost(host)) {
+    throw new Error(`Refusing to bind non-loopback host "${host}". Only 127.0.0.1 or ::1 is allowed.`);
+  }
+
+  const db = openWorkbenchDb(dataDir);
+  const orcaBridge = createOrcaBridge({ orcaBin });
+  const gateSigner = createGateSigner({ repoRoot });
+  const remoteProbe = createRemoteProbe();
+  const csrfToken = crypto.randomBytes(24).toString("hex");
+  const webRoot = path.join(repoRoot, "web");
+
+  let lastScan = null;
+  let lastScanAt = 0;
+  let watchers = [];
+  const sseClients = new Set();
+  let broadcastTimer = null;
+  let runtimeTimer = null;
+
+  function broadcastSse(eventName, payload) {
+    const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(data);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function refreshScan({ force = false, orcaSessionMap = null } = {}) {
+    const now = Date.now();
+    if (!force && lastScan && now - lastScanAt < 1500) return lastScan;
+    lastScan = scanAllProjects({ db, orcaSessionMap, remoteProbe });
+    lastScanAt = now;
+    return lastScan;
+  }
+
+  function scheduleRefreshBroadcast(reason = "fs_change") {
+    if (broadcastTimer) clearTimeout(broadcastTimer);
+    broadcastTimer = setTimeout(() => {
+      try {
+        const scanned = refreshScan({ force: true });
+        broadcastSse("project_updated", {
+          reason,
+          externalVolumeMounted: scanned.externalVolumeMounted,
+          count: scanned.projects.length,
+          at: new Date().toISOString(),
+        });
+      } catch {
+        // 避免监听异常崩掉常驻服务
+      }
+    }, 350);
+  }
+
+  function setupWatchers() {
+    for (const w of watchers) {
+      try {
+        w.close();
+      } catch {
+        // 忽略关闭错误
+      }
+    }
+    watchers = [];
+    const roots = getConfiguredRoots(db);
+    for (const r of roots) {
+      if (!r.mounted) continue;
+      try {
+        const watcher = fs.watch(r.realPath, { recursive: false }, () => {
+          scheduleRefreshBroadcast("root_change");
+        });
+        watcher.on("error", () => {});
+        watchers.push(watcher);
+      } catch {
+        // 跳过不支持 watch 的目录
+      }
+    }
+  }
+
+  function startRuntimeLoop() {
+    if (runtimeTimer) return;
+    runtimeTimer = setInterval(async () => {
+      if (sseClients.size === 0) return;
+      const scanned = refreshScan({ force: false });
+      const activeRemote = [...scanned.detailsBySlug.values()].filter(
+        (p) => !p.readOnlyLegacy && !p.cachedOffline && p.status === "running",
+      );
+      let orcaRes = null;
+      if (activeRemote.length > 0 || scanned.projects.some((p) => p.orca?.sessionId)) {
+        try {
+          orcaRes = await orcaBridge.getWorktreeStatuses();
+        } catch {
+          orcaRes = null;
+        }
+      }
+      // 仅在有 SSE 客户端连接且存在活跃远端项目时，按节流执行只读 SSH 探针
+      const probeUpdates = {};
+      for (const proj of activeRemote.slice(0, 2)) {
+        const stage = String(proj.currentStageLabel || "");
+        if (/Step [2345]|渲染|配音|样张|总装/.test(stage)) {
+          const info = await remoteProbe.probeProject({
+            slug: proj.slug,
+            projectDir: proj.paths.main,
+            activeStage: stage,
+            force: false,
+          });
+          probeUpdates[proj.slug] = info;
+        }
+      }
+      broadcastSse("runtime_tick", {
+        at: new Date().toISOString(),
+        orcaOk: orcaRes ? orcaRes.ok : null,
+        probes: probeUpdates,
+      });
+    }, 8000);
+    runtimeTimer.unref?.();
+  }
+
+  function resolveRootForMedia(rootKey, scanned) {
+    if (!rootKey) return null;
+    if (scanned.detailsBySlug.has(rootKey)) {
+      const p = scanned.detailsBySlug.get(rootKey);
+      return p.paths.main;
+    }
+    if (rootKey.endsWith("-archival")) {
+      const base = rootKey.slice(0, -"-archival".length);
+      const p = scanned.detailsBySlug.get(base);
+      if (p?.paths?.archival) return p.paths.archival;
+    }
+    const foundRoot = scanned.roots.find((r) => r.path === rootKey || r.realPath === rootKey);
+    if (foundRoot?.mounted) return foundRoot.realPath;
+    return null;
+  }
+
+  function isContainedInWatchedRoots(targetReal, scanned) {
+    for (const r of scanned.roots) {
+      if (!r.mounted) continue;
+      if (isSubPath(r.realPath, targetReal)) return true;
+    }
+    return false;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
+      const pathname = decodeURIComponent(reqUrl.pathname);
+
+      // 安全边界：Host 与 Origin 校验
+      if (!isAllowedHostHeader(req.headers.host) || !isAllowedOrigin(req.headers.origin)) {
+        return sendJson(res, 403, { ok: false, error: "origin_forbidden" });
+      }
+
+      // 写操作强制校验 CSRF Token
+      if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE") {
+        const token = req.headers["x-workbench-csrf"];
+        if (!token || token !== csrfToken) {
+          return sendJson(res, 403, { ok: false, error: "csrf_invalid" });
+        }
+      }
+
+      // 1. GET /api/bootstrap
+      if (req.method === "GET" && pathname === "/api/bootstrap") {
+        const scanned = refreshScan({ force: false });
+        const counts = { total: scanned.projects.length, needsYou: 0, running: 0, archived: 0, legacy: 0 };
+        for (const p of scanned.projects) {
+          if (p.status === "needs_user") counts.needsYou++;
+          else if (p.status === "running") counts.running++;
+          else if (p.status === "legacy") counts.legacy++;
+          else counts.archived++;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          csrfToken,
+          version: "1.0.0",
+          serverTime: new Date().toISOString(),
+          storageRoots: scanned.roots,
+          externalVolumeMounted: scanned.externalVolumeMounted,
+          pmWorkspace: orcaBridge.pmWorkspace,
+          remote: remoteProbe.getDefaultRemoteSummary(),
+          counts,
+        });
+      }
+
+      // 2. GET /api/agents
+      if (req.method === "GET" && pathname === "/api/agents") {
+        const refresh = reqUrl.searchParams.get("refresh") === "1";
+        const agents = await orcaBridge.getAgents({ refresh });
+        return sendJson(res, 200, agents);
+      }
+
+      // 3. GET /api/projects
+      if (req.method === "GET" && pathname === "/api/projects") {
+        const scanned = refreshScan({ force: reqUrl.searchParams.get("refresh") === "1" });
+        return sendJson(res, 200, {
+          ok: true,
+          externalVolumeMounted: scanned.externalVolumeMounted,
+          projects: scanned.projects,
+        });
+      }
+
+      // 4. GET /api/projects/:slug/messages
+      const msgMatch = /^\/api\/projects\/([^/]+)\/messages$/.exec(pathname);
+      if (req.method === "GET" && msgMatch) {
+        const slug = msgMatch[1];
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        const limit = Math.min(100, Math.max(1, Number(reqUrl.searchParams.get("limit") || 20)));
+        const targetId = proj.orca?.chatId || proj.orca?.sessionId;
+        const msgRes = await orcaBridge.readMessages(targetId, limit);
+        return sendJson(res, 200, msgRes);
+      }
+
+      // 4b. GET /api/projects/:slug
+      const projMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
+      if (req.method === "GET" && projMatch) {
+        const slug = projMatch[1];
+        const scanned = refreshScan({ force: reqUrl.searchParams.get("refresh") === "1" });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        const copy = { ...proj };
+        const chatTarget = proj.orca?.chatId || proj.orca?.sessionId;
+        if (chatTarget && reqUrl.searchParams.get("withMessages") === "1") {
+          const msgRes = await orcaBridge.readMessages(chatTarget, 20);
+          copy.messages = msgRes.messages || [];
+        }
+        return sendJson(res, 200, { ok: true, project: copy });
+      }
+
+      // 5. POST /api/projects/launch
+      if (req.method === "POST" && pathname === "/api/projects/launch") {
+        const body = await readJsonBody(req);
+        const { skill, brief, mode = "pm", hostId, modelId, effort, options: requested = {} } = body;
+        if (!requested || typeof requested !== "object" || Array.isArray(requested)) {
+          return sendJson(res, 400, { ok: false, error: "invalid_options" });
+        }
+        const defaults = matrixDefaults(skill);
+        const options = requested.supplementForLegacySlug ? requested : { ...defaults, ...requested };
+        if (("aspect" in options && !["9x16", "16x9", "dual"].includes(options.aspect)) ||
+            Object.keys(defaults).some((k) => k !== "aspect" && k in options && typeof options[k] !== "boolean")) {
+          return sendJson(res, 400, { ok: false, error: "invalid_matrix" });
+        }
+        if (!skill || !brief || !hostId) {
+          return sendJson(res, 400, { ok: false, error: "missing_required_fields" });
+        }
+        const scanned = refreshScan({ force: false });
+        const supplementSlug = options.supplementForLegacySlug || null;
+        const supplementKind = options.supplementKind || "archival";
+        const slug = body.slug
+          ? slugify(body.slug)
+          : supplementSlug
+            ? (supplementKind === "archival" ? `${supplementSlug}-archival` : `${supplementSlug}-${supplementKind}`)
+            : slugify(brief);
+
+        let projectPath;
+        let collectionDir;
+        if (supplementSlug && supplementKind === "minitool") {
+          const mtRoot = scanned.roots.find((r) => r.kind === "minitool" && r.mounted);
+          const hall = Object.keys(COLLECTIONS).find((name) => COLLECTIONS[name][1] === skill);
+          if (!hall || typeof supplementSlug !== "string" || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(supplementSlug)) {
+            return sendJson(res, 400, { ok: false, error: "invalid_minitool_target" });
+          }
+          if (!mtRoot) return sendJson(res, 400, { ok: false, error: "no_minitool_root" });
+          collectionDir = path.join(mtRoot.realPath, hall);
+          projectPath = path.join(collectionDir, "exhibits", supplementSlug);
+          if (!fs.existsSync(path.join(collectionDir, "collection.json")) ||
+              [collectionDir, path.dirname(projectPath), projectPath].some((dir) => fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())) {
+            return sendJson(res, 400, { ok: false, error: "invalid_collection" });
+          }
+        } else {
+          const targetKind = skill === "scenic-history-video" ? "travel" : "video";
+          const root = scanned.roots.find((r) => r.kind === targetKind && r.mounted) || scanned.roots.find((r) => r.mounted);
+          if (!root) return sendJson(res, 400, { ok: false, error: "no_mounted_root" });
+          const projSub = path.join(root.realPath, "projects");
+          projectPath = fs.existsSync(projSub) ? path.join(projSub, slug) : path.join(root.realPath, slug);
+        }
+
+        // 若单补目标指向旧片主目录，严禁改动
+        if (supplementSlug) {
+          const legacyProj = scanned.detailsBySlug.get(supplementSlug);
+          if (legacyProj && path.resolve(projectPath) === path.resolve(legacyProj.paths.main)) {
+            return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+          }
+        }
+
+        if (!supplementSlug && (scanned.detailsBySlug.has(slug) || fs.existsSync(projectPath))) {
+          return sendJson(res, 409, { ok: false, error: "project_already_exists" });
+        }
+        // 展品只能通过注册工具写入，单补工作状态与待审源文件留在工作台。
+        const stateDir = collectionDir ? path.resolve(dataDir, "supplements", path.basename(collectionDir), supplementSlug) : projectPath;
+        fs.mkdirSync(stateDir, { recursive: true });
+        const prompt = buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot, hostId, options });
+
+        const launchRes = await orcaBridge.launchSession({
+          mode,
+          worktreePath: collectionDir || path.dirname(projectPath),
+          hostId,
+          modelId,
+          effort,
+          prompt,
+        });
+        if (!launchRes.ok) {
+          return sendJson(res, 502, { ok: false, error: launchRes.error || "orca_launch_failed" });
+        }
+
+        // 初始化旁路 .workbench/state.json（不污染旧片主目录）
+        const initialized = await gateSigner.initState({
+          options: supplementSlug ? undefined : options,
+          projectDir: stateDir,
+          slug,
+          skill,
+          title: brief.slice(0, 32),
+          mode,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          itemId: launchRes.itemId,
+        });
+
+        if (!initialized.ok) return sendJson(res, 500, { ok: false, error: "state_init_failed", sessionId: launchRes.sessionId });
+        db.upsertSession({
+          slug,
+          mode,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          itemId: launchRes.itemId,
+          hostId,
+          modelId: modelId || null,
+          effort: effort || null,
+          projectPath,
+          skill,
+        });
+
+        scheduleRefreshBroadcast("project_launched");
+        return sendJson(res, 200, {
+          ok: true,
+          slug,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          projectPath,
+          ...(collectionDir ? { stateDir } : {}),
+        });
+      }
+
+      // 6. POST /api/projects/:slug/gates/decide
+      const decideMatch = /^\/api\/projects\/([^/]+)\/gates\/decide$/.exec(pathname);
+      if (req.method === "POST" && decideMatch) {
+        const slug = decideMatch[1];
+        const body = await readJsonBody(req);
+        const { scope, action, note, decisionText, selectedOption, selectedModel, inputsJson, signature } = body;
+        if (!scope || !action) {
+          return sendJson(res, 400, { ok: false, error: "missing_scope_or_action" });
+        }
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+
+        // 旧片主目录严禁写入
+        if (proj.readOnlyLegacy) {
+          return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        }
+
+        const projectDir = proj.paths.main;
+        const sessionId = proj.orca?.sessionId || null;
+
+        if (action === "approve") {
+          const phrase = decisionText || gateSigner.canonicalApproveTextForScope(scope);
+          let refId = null;
+          if (sessionId) {
+            const sendRes = await orcaBridge.sendMessage(sessionId, phrase);
+            if (!sendRes.ok) {
+              return sendJson(res, 502, { ok: false, error: sendRes.error || "orca_send_failed" });
+            }
+            refId = sendRes.receiptId || gateSigner.generateLocalReceiptRef("wb-orca");
+          } else {
+            refId = gateSigner.generateLocalReceiptRef("wb-local");
+          }
+
+          const signRes = await gateSigner.sign({
+            projectDir,
+            slug,
+            scope,
+            ref: refId,
+            role: "user",
+            decisionText: phrase,
+            inputsJson,
+            signature,
+            note,
+          });
+          if (!signRes.ok) {
+            return sendJson(res, 400, { ok: false, error: signRes.error || "sign_failed", detail: signRes });
+          }
+
+          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
+            await gateSigner.patchState(projectDir, { pendingGate: null });
+            await gateSigner.recordEvent(projectDir, "gate_approved", { scope, ref: refId, decisionText: phrase });
+          }
+
+          scheduleRefreshBroadcast("gate_approved");
+          return sendJson(res, 200, { ok: true, receipt: { ...signRes, sentToSession: Boolean(sessionId), ref: refId } });
+        }
+
+        if (action === "reject") {
+          if (!note || !String(note).trim()) {
+            return sendJson(res, 400, { ok: false, error: "reject_note_required" });
+          }
+          const reworkText = `【打回返修 · ${scope}】${String(note).trim()}`;
+          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
+            await gateSigner.recordEvent(projectDir, "gate_rejected", { scope, note: String(note).trim() });
+          }
+          let sendRes = null;
+          if (sessionId) {
+            sendRes = await orcaBridge.sendMessage(sessionId, reworkText);
+          }
+          scheduleRefreshBroadcast("gate_rejected");
+          return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });
+        }
+
+        if (action === "select_option" || action === "resume_handoff") {
+          const msg =
+            action === "select_option"
+              ? `【选择确认 · ${scope}】${selectedOption || ""} ${selectedModel ? JSON.stringify(selectedModel) : ""} ${note || ""}`.trim()
+              : `【已完成接力 · ${scope}】继续执行。${note || ""}`.trim();
+          appendDecisionRow(projectDir, {
+            scope,
+            decision: msg,
+            decider: "user (workbench)",
+            note: selectedOption || "",
+          });
+          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
+            await gateSigner.patchState(projectDir, { pendingGate: null });
+            await gateSigner.recordEvent(projectDir, action, { scope, selectedOption, selectedModel, note });
+          }
+          let sendRes = null;
+          if (sessionId) {
+            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+          }
+          scheduleRefreshBroadcast(action);
+          return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });
+        }
+
+        return sendJson(res, 400, { ok: false, error: "unsupported_action" });
+      }
+
+      // 7. POST /api/projects/:slug/message
+      const sendMatch = /^\/api\/projects\/([^/]+)\/message$/.exec(pathname);
+      if (req.method === "POST" && sendMatch) {
+        const slug = sendMatch[1];
+        const body = await readJsonBody(req);
+        const text = String(body.text || "").trim();
+        if (!text) return sendJson(res, 400, { ok: false, error: "empty_message" });
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (!proj.orca?.sessionId) {
+          return sendJson(res, 409, { ok: false, error: "session_not_bound" });
+        }
+        const sendRes = await orcaBridge.sendMessage(proj.orca.sessionId, text);
+        return sendJson(res, sendRes.ok ? 200 : 502, sendRes);
+      }
+
+      // 8a. POST /api/projects/:slug/remote/probe
+      const probeMatch = /^\/api\/projects\/([^/]+)\/remote\/probe$/.exec(pathname);
+      if (req.method === "POST" && probeMatch) {
+        const slug = probeMatch[1];
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        const info = await remoteProbe.probeProject({
+          slug,
+          projectDir: proj.paths.main,
+          activeStage: proj.currentStageLabel,
+          force: true,
+        });
+        return sendJson(res, 200, { ok: true, remote: info });
+      }
+
+      // 8b. POST /api/projects/:slug/remote/pull-frame
+      const pullMatch = /^\/api\/projects\/([^/]+)\/remote\/pull-frame$/.exec(pathname);
+      if (req.method === "POST" && pullMatch) {
+        const slug = pullMatch[1];
+        const body = await readJsonBody(req);
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (proj.readOnlyLegacy) return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        const pullRes = await remoteProbe.pullFrame({
+          slug,
+          projectDir: proj.paths.main,
+          remoteRelPath: body.remoteRelPath,
+        });
+        return sendJson(res, pullRes.ok ? 200 : 400, pullRes);
+      }
+
+      // 9. POST / DELETE /api/roots
+      if (pathname === "/api/roots" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!body.path || !path.isAbsolute(body.path)) {
+          return sendJson(res, 400, { ok: false, error: "absolute_path_required" });
+        }
+        db.addCustomRoot(path.resolve(body.path), body.kind || "video", body.label || null);
+        setupWatchers();
+        scheduleRefreshBroadcast("roots_updated");
+        return sendJson(res, 200, { ok: true, roots: getConfiguredRoots(db) });
+      }
+      if (pathname === "/api/roots" && req.method === "DELETE") {
+        const body = await readJsonBody(req);
+        if (!body.path) return sendJson(res, 400, { ok: false, error: "path_required" });
+        db.removeCustomRoot(path.resolve(body.path));
+        setupWatchers();
+        scheduleRefreshBroadcast("roots_updated");
+        return sendJson(res, 200, { ok: true, roots: getConfiguredRoots(db) });
+      }
+
+      // 10a. GET /api/media?root=<idOrSlug>&path=<relPath>
+      if (req.method === "GET" && pathname === "/api/media") {
+        const rootKey = reqUrl.searchParams.get("root") || "";
+        const relPath = reqUrl.searchParams.get("path") || "";
+        if (!rootKey || !relPath) return sendJson(res, 400, { ok: false, error: "missing_params" });
+        if (isPathForbidden(relPath)) return sendJson(res, 403, { ok: false, error: "forbidden_path" });
+
+        const scanned = refreshScan({ force: false });
+        const baseDir = resolveRootForMedia(rootKey, scanned);
+        if (!baseDir) return sendJson(res, 404, { ok: false, error: "root_not_found" });
+
+        const candidate = path.resolve(baseDir, relPath);
+        if (!fs.existsSync(candidate)) return sendJson(res, 404, { ok: false, error: "file_not_found" });
+        const baseReal = fs.realpathSync(baseDir);
+        const targetReal = fs.realpathSync(candidate);
+
+        if (!isSubPath(baseReal, targetReal) || !isContainedInWatchedRoots(targetReal, scanned)) {
+          return sendJson(res, 403, { ok: false, error: "path_outside_whitelist" });
+        }
+        if (isPathForbidden(path.basename(targetReal)) || isPathForbidden(path.relative(baseReal, targetReal))) {
+          return sendJson(res, 403, { ok: false, error: "forbidden_sensitive_file" });
+        }
+        if (/\.html?$/i.test(targetReal)) {
+          const headers = { "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; frame-ancestors 'self'" };
+          if (path.basename(targetReal) !== "article.html") return streamFileWithRange(req, res, targetReal, headers);
+          // 仅重写同目录普通图片名，实际取图仍须通过媒体接口的路径与敏感文件检查。
+          const folder = path.relative(baseReal, path.dirname(targetReal));
+          const html = fs.readFileSync(targetReal, "utf8").replace(/(<img\b[^>]*?\ssrc\s*=\s*)(["'])([^"']*)\2/gi,
+            (_, prefix, quote, src) => {
+              if (!/^[\w\p{L}-][\w\p{L}. -]*\.(png|jpe?g|webp)$/iu.test(src) || isPathForbidden(src)) return prefix + quote + "data:," + quote;
+              const url = `/api/media?root=${encodeURIComponent(rootKey)}&path=${encodeURIComponent(path.join(folder, src))}`;
+              return prefix + quote + url + quote;
+            });
+          res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "no-store" });
+          return res.end(html);
+        }
+        return streamFileWithRange(req, res, targetReal);
+      }
+
+      // 10b. GET /sandbox/:slug/*
+      const sandboxMatch = /^\/sandbox\/([^/]+)(\/.*)?$/.exec(pathname);
+      if (req.method === "GET" && sandboxMatch) {
+        const slug = sandboxMatch[1];
+        const sub = sandboxMatch[2] || "/index.html";
+        const rel = sub === "/" ? "index.html" : sub.replace(/^\/+/, "");
+        if (isPathForbidden(rel)) return sendJson(res, 403, { ok: false, error: "forbidden_path" });
+
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        const mtDir = proj?.paths?.minitool;
+        if (!mtDir || !fs.existsSync(mtDir)) {
+          return sendJson(res, 404, { ok: false, error: "sandbox_not_found" });
+        }
+        const useDist = proj.cabinets.minitool.sandboxRoot === "dist" || fs.existsSync(path.join(mtDir, "dist", "index.html"));
+        const distDir = useDist ? path.join(mtDir, "dist") : mtDir;
+        const candidate = path.resolve(distDir, rel);
+        if (!fs.existsSync(candidate)) return sendJson(res, 404, { ok: false, error: "sandbox_asset_not_found" });
+        const distReal = fs.realpathSync(distDir);
+        const targetReal = fs.realpathSync(candidate);
+        if (!isSubPath(distReal, targetReal) || !isContainedInWatchedRoots(targetReal, scanned) || isPathForbidden(path.relative(distReal, targetReal))) {
+          return sendJson(res, 403, { ok: false, error: "sandbox_traversal_forbidden" });
+        }
+        return streamFileWithRange(req, res, targetReal, {
+          "content-security-policy": "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; frame-ancestors 'self'",
+        });
+      }
+
+      // 11. GET /api/events (SSE)
+      if (req.method === "GET" && pathname === "/api/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        });
+        sseClients.add(res);
+        const scanned = refreshScan({ force: false });
+        res.write(
+          `event: snapshot\ndata: ${JSON.stringify({
+            externalVolumeMounted: scanned.externalVolumeMounted,
+            count: scanned.projects.length,
+            at: new Date().toISOString(),
+          })}\n\n`,
+        );
+        req.on("close", () => {
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      // 本机已安装的免费可商用开源字库白名单直供（SIL OFL 1.1：霞鹜文楷 + 思源黑体）
+      const fontDir = process.env.WORKBENCH_FONT_DIR || path.join(homedir(), "Library/Fonts");
+      const ALLOWED_LOCAL_FONTS = {
+        "LxgwWenKai-Regular.ttf": path.join(fontDir, "LxgwWenKai-Regular.ttf"),
+        "NotoSansSC-Regular.otf": path.join(fontDir, "NotoSansSC-Regular.otf"),
+        "NotoSansSC-Bold.otf": path.join(fontDir, "NotoSansSC-Bold.otf"),
+      };
+      if (req.method === "GET" && pathname.startsWith("/fonts/")) {
+        const fontName = pathname.slice("/fonts/".length);
+        const fontPath = Object.prototype.hasOwnProperty.call(ALLOWED_LOCAL_FONTS, fontName)
+          ? ALLOWED_LOCAL_FONTS[fontName]
+          : null;
+        if (!fontPath || !fs.existsSync(fontPath)) {
+          return sendJson(res, 404, { ok: false, error: "font_not_found" });
+        }
+        return streamFileWithRange(req, res, fontPath, {
+          "cache-control": "public, max-age=86400",
+        });
+      }
+
+      // 静态托管 web/
+      if (req.method === "GET" && !pathname.startsWith("/api/")) {
+        const clean = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        if (clean.includes("..")) return sendJson(res, 403, { ok: false, error: "forbidden" });
+        const candidate = path.join(webRoot, clean);
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return streamFileWithRange(req, res, candidate);
+        }
+        const fallbackIndex = path.join(webRoot, "index.html");
+        if (fs.existsSync(fallbackIndex)) {
+          return streamFileWithRange(req, res, fallbackIndex);
+        }
+        return sendJson(res, 404, { ok: false, error: "web_not_built_yet" });
+      }
+
+      return sendJson(res, 404, { ok: false, error: "not_found" });
+    } catch (err) {
+      if (err.message === "payload_too_large") {
+        return sendJson(res, 413, { ok: false, error: "payload_too_large" });
+      }
+      return sendJson(res, 500, { ok: false, error: "internal_error", detail: err.message });
+    }
+  });
+
+  return {
+    server,
+    db,
+    csrfToken,
+    async listen() {
+      setupWatchers();
+      startRuntimeLoop();
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, resolve);
+      });
+      const addr = server.address();
+      return { host, port: typeof addr === "object" && addr ? addr.port : port };
+    },
+    async close() {
+      if (runtimeTimer) clearInterval(runtimeTimer);
+      if (broadcastTimer) clearTimeout(broadcastTimer);
+      for (const w of watchers) {
+        try {
+          w.close();
+        } catch {
+          // 忽略
+        }
+      }
+      for (const c of sseClients) {
+        try {
+          c.end();
+        } catch {
+          // 忽略
+        }
+      }
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      db.close();
+    },
+  };
+}
+
+// 仅在直接作为主入口执行时启动监听
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const host = process.env.HOST || "127.0.0.1";
+  const port = Number(process.env.PORT || 18420);
+  const app = createWorkbenchServer({ host, port });
+  app.listen().then((addr) => {
+    console.log(`[video-workbench] listening on http://${addr.host}:${addr.port}`);
+  }).catch((err) => {
+    console.error(`[video-workbench] failed to start: ${err.message}`);
+    process.exit(1);
+  });
+}

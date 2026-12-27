@@ -1,0 +1,12 @@
+{
+  "name": "video-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local zero-dependency cockpit for scenic-history-video, artifact-teardown-video and cooking-process-video",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {}
+}

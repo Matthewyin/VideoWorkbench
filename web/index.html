@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>制片台 · 暗房审片室</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="wb-app" id="wbApp">
+    <header class="wb-nav">
+      <div class="wb-brand-group">
+        <h1 class="wb-wordmark">制片台</h1>
+        <select class="wb-select wb-film-select" id="filmSelect" aria-label="切换在制与历史影片">
+          <option value="">正在加载片库...</option>
+        </select>
+      </div>
+
+      <nav class="wb-seg" role="tablist" aria-label="工作台视图模式">
+        <button class="wb-seg-item" type="button" role="tab" aria-selected="true" data-mode="cockpit" id="navCockpit">审片驾驶舱</button>
+        <button class="wb-seg-item" type="button" role="tab" aria-selected="false" data-mode="lightbox" id="navLightbox">五轨材料灯箱</button>
+        <button class="wb-seg-item" type="button" role="tab" aria-selected="false" data-mode="slate" id="navSlate">片库与新片立项</button>
+      </nav>
+
+      <div class="wb-telemetry" id="topTelemetry">
+        <span>外置盘 <strong id="diskStatus">检测中</strong></span>
+        <span>远端 <strong id="remoteStatus">待探测</strong></span>
+      </div>
+    </header>
+
+    <div class="wb-offline-bar wb-hidden" id="offlineBanner" role="status">
+      外置盘当前未挂载，已自动切换至 SQLite 只读缓存快照。插盘后将自动恢复实时监听。
+    </div>
+
+    <main id="viewCockpit" class="wb-cockpit" aria-label="审片驾驶舱"></main>
+    <section id="viewLightbox" class="wb-lightbox wb-hidden" aria-label="五轨材料灯箱"></section>
+    <section id="viewSlate" class="wb-slate-view wb-hidden" aria-label="片库与新片立项"></section>
+
+    <div class="wb-toast wb-hidden" id="wbToast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>

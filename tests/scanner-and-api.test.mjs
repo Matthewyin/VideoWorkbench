@@ -1,0 +1,653 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { createWorkbenchServer } from "../server/index.mjs";
+
+function fixtureDir(prefix) {
+  const root = process.env.WORKBENCH_TEST_LOCK_DIR || os.tmpdir();
+  fs.mkdirSync(root, { recursive: true });
+  return fs.mkdtempSync(path.join(root, prefix));
+}
+
+function snapshotDirTree(dir) {
+  const result = {};
+  function walk(curr) {
+    for (const e of fs.readdirSync(curr, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(curr, e.name);
+      const rel = path.relative(dir, full);
+      const st = fs.statSync(full);
+      if (e.isDirectory()) {
+        result[rel] = `dir:${Math.floor(st.mtimeMs)}`;
+        walk(full);
+      } else {
+        const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        result[rel] = `file:${st.size}:${Math.floor(st.mtimeMs)}:${hash}`;
+      }
+    }
+  }
+  walk(dir);
+  return result;
+}
+
+function writeJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
+}
+
+function createFakeOrcaStub(binDir) {
+  const logFile = path.join(binDir, "orca-calls.jsonl");
+  const stubPath = path.join(binDir, "orca.cjs");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args }) + "\\n");
+
+if (args[0] === "agent" && args[1] === "installed") {
+  console.log(JSON.stringify({ ok: true, result: { agents: [
+    { id: "codex", name: "Codex", default: true },
+    { id: "antigravity", name: "Antigravity", default: false }
+  ] } }));
+} else if (args[0] === "agent" && args[1] === "models") {
+  const ag = args[args.indexOf("--agent") + 1];
+  const models = ag === "codex"
+    ? [
+        { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", defaultEffort: "high", efforts: [{ value: "low" }, { value: "high" }] },
+        { id: "kimi-code/k3.1-pro", label: "kimi-code/k3.1-pro", description: "Routed via opencodex -> kimi-code", defaultEffort: "high", efforts: [{ value: "high" }] }
+      ]
+    : [
+        { id: "gemini-4-carbon", label: "Gemini Carbon", defaultEffort: "high", efforts: [{ value: "low" }, { value: "high" }] },
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", defaultEffort: "high", efforts: [{ value: "high" }] }
+      ];
+  console.log(JSON.stringify({ ok: true, result: { agent: ag, models } }));
+} else if (args[0] === "worktree" && args[1] === "ps") {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+} else if (args[0] === "agent" && args[1] === "launch") {
+  const seq = (fs.readFileSync(${JSON.stringify(logFile)}, "utf8").trim().split("\\n").length);
+  const sid = "orca_session_id:11111111-2222-3333-4444-" + String(seq).padStart(12, "0");
+  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: sid, chatId: sid.replace("orca_session_id:", ""), itemId: 400 + seq } }));
+} else if (args[0] === "agent" && args[1] === "send") {
+  const seq = (fs.readFileSync(${JSON.stringify(logFile)}, "utf8").trim().split("\\n").length);
+  console.log(JSON.stringify({ ok: true, result: { requestId: "req-stub-" + String(seq).padStart(6, "0") } }));
+} else if (args[0] === "agent" && args[1] === "read") {
+  console.log(JSON.stringify({ ok: true, result: { state: "idle", messages: [{ id: "m1", role: "assistant", text: "stub ready" }] } }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: "unknown_cmd" }));
+  process.exit(1);
+}
+`;
+  fs.writeFileSync(stubPath, script, { mode: 0o755 });
+  return { stubPath, logFile };
+}
+
+function httpGet(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    http.get(url, { headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    }).on("error", reject);
+  });
+}
+
+function httpRequest(url, { method = "GET", headers = {}, json = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = json !== null ? JSON.stringify(json) : null;
+    const reqHeaders = { ...headers };
+    if (payload !== null) {
+      reqHeaders["content-type"] = "application/json";
+      reqHeaders["content-length"] = Buffer.byteLength(payload);
+    }
+    const req = http.request(url, { method, headers: reqHeaders }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(buf.toString("utf8"));
+        } catch {
+          parsed = null;
+        }
+        resolve({ status: res.statusCode, headers: res.headers, body: buf, json: parsed });
+      });
+    });
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+test("scanner aggregation, legacy zero-write, offline fallback, security, range streaming, orca launch & gate decide", async () => {
+  const tmp = fixtureDir("wb-test-");
+  const travelRoot = path.join(tmp, "travel");
+  const videoRoot = path.join(tmp, "video");
+  const minitoolRoot = path.join(tmp, "xhs-minitools");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(videoRoot, { recursive: true });
+  fs.mkdirSync(minitoolRoot, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+
+  // 夹具 1：现代 scenic-history-video + 同级 -archival + 同名 xhs-minitools
+  const wumenDir = path.join(travelRoot, "projects", "wumen");
+  const sigC02 = "a".repeat(64);
+  writeJson(path.join(wumenDir, "design-tokens.json"), {
+    profile: "scenic",
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    colors: { background: "#254F60", subtitle: "#FFF8E7", outline: "#141414" },
+  });
+  writeJson(path.join(wumenDir, "render-manifest.json"), {
+    schema: 1,
+    profile: "scenic",
+    chunks: [{ id: "C02", state: "rendered", signature: sigC02 }],
+    deliverables: [{ path: "output/wumen-v1.mp4", state: "pending_review" }],
+  });
+  writeJson(path.join(wumenDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "wumen",
+    title: "北京午门",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: "orca_session_id:aaaa1111-2222-3333-4444-555566667777", pmChatId: "aaaa1111-2222-3333-4444-555566667777" },
+    pendingGate: { gateId: "gate-wumen-C02", kind: "engine_approval", scope: "C02", signature: sigC02, canonicalApproveText: "同意按此预览继续" },
+  });
+  fs.mkdirSync(path.join(wumenDir, "output"), { recursive: true });
+  fs.writeFileSync(path.join(wumenDir, "output", "wumen-v1.mp4"), Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz"));
+  fs.writeFileSync(path.join(wumenDir, ".env"), "SECRET_API_KEY=do-not-expose");
+  fs.mkdirSync(path.join(wumenDir, "公众号贴图", "v1-test"), { recursive: true });
+  fs.writeFileSync(path.join(wumenDir, "公众号贴图", "微信回执.json"), JSON.stringify({ draft_id: "d1", token: "secret-token" }));
+  fs.writeFileSync(path.join(wumenDir, "发布稿.md"), "<!-- scenic-history-video:wechat:start -->\n```text\n01｜午门全景｜1922年\n```\n<!-- scenic-history-video:wechat:end -->");
+  writeJson(path.join(wumenDir, "tts", "manifest.json"), {
+    segments: [{
+      id: "seg_01",
+      subtitles: [
+        { text: "这是一句超过十六个汉字的故意违规测试字幕条目", duration: 2.0 },
+        { text: "太短", duration: 0.5 },
+      ],
+    }],
+  });
+  fs.mkdirSync(path.join(travelRoot, "projects", "wumen-archival"), { recursive: true });
+  writeJson(path.join(travelRoot, "projects", "wumen-archival", "archival.json"), { city: "北京", shots: [] });
+  fs.mkdirSync(path.join(minitoolRoot, "wumen", "dist"), { recursive: true });
+  fs.writeFileSync(path.join(minitoolRoot, "wumen", "dist", "index.html"), "<html><body>wumen sandbox</body></html>");
+
+  // 夹具 2：历史旧片（无 .workbench 与无 render-manifest.json），校验零改动
+  const legacyDir = path.join(videoRoot, "old-yucong");
+  fs.mkdirSync(path.join(legacyDir, "output"), { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, "output", "yucong-v1.mp4"), Buffer.from("legacy-video-bytes"));
+  fs.writeFileSync(path.join(legacyDir, "发布稿.md"), "### 视频号 · 良渚玉琮\n内容");
+  const legacyBefore = snapshotDirTree(legacyDir);
+
+  // 夹具 3：独立无主小工具
+  fs.mkdirSync(path.join(minitoolRoot, "solo-lamp", "dist"), { recursive: true });
+  fs.writeFileSync(path.join(minitoolRoot, "solo-lamp", "dist", "index.html"), "<html><body>solo lamp</body></html>");
+  fs.writeFileSync(path.join(minitoolRoot, "solo-lamp", "DESIGN.md"), "# Design");
+
+  // 夹具 4：模拟烹饪片
+  const cookDir = path.join(videoRoot, "beijing-shuan-yangrou");
+  fs.mkdirSync(path.join(cookDir, "work", "v3_9x16"), { recursive: true });
+  fs.mkdirSync(path.join(cookDir, "work", "v3"), { recursive: true });
+  writeJson(path.join(cookDir, "render-manifest.json"), { schema: 1, profile: "cooking-9x16", chunks: [] });
+  writeJson(path.join(cookDir, "tts", "manifest.json"), {
+    segments: [{ id: "s1", subtitles: [{ text: "十五个字以内的极快超速食安提醒测试文字啊", duration: 1.0 }] }],
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevOrca = process.env.WORKBENCH_ORCA_BIN;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([
+    { path: travelRoot, kind: "travel", external: true },
+    { path: videoRoot, kind: "video", external: false },
+    { path: minitoolRoot, kind: "minitool", external: true },
+  ]);
+  process.env.WORKBENCH_ORCA_BIN = stubPath;
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+
+  try {
+    // 1. bootstrap & CSRF
+    const boot = await httpRequest(`${baseUrl}/api/bootstrap`);
+    assert.equal(boot.status, 200);
+    assert.ok(boot.json.csrfToken);
+    assert.equal(boot.json.externalVolumeMounted, true);
+    const csrf = boot.json.csrfToken;
+
+    // 2. agents 动态探测与 providerFamily/triggerPrefix 标注
+    const agents = await httpRequest(`${baseUrl}/api/agents?refresh=1`);
+    assert.equal(agents.status, 200);
+    const codex = agents.json.hosts.find((h) => h.id === "codex");
+    assert.equal(codex.triggerPrefix, "$");
+    assert.equal(codex.models.find((m) => m.id.includes("kimi")).providerFamily, "kimi");
+    const ag = agents.json.hosts.find((h) => h.id === "antigravity");
+    assert.equal(ag.triggerPrefix, "/");
+    assert.equal(ag.models.find((m) => m.id.includes("claude")).providerFamily, "anthropic");
+
+    // 3. projects 聚合 & 排序（needs_user 置顶）
+    const list = await httpRequest(`${baseUrl}/api/projects`);
+    assert.equal(list.status, 200);
+    assert.equal(list.json.projects[0].slug, "wumen");
+    assert.equal(list.json.projects[0].status, "needs_user");
+    assert.ok(list.json.projects.some((p) => p.slug === "solo-lamp"));
+    assert.ok(list.json.projects.some((p) => p.slug === "old-yucong" && p.readOnlyLegacy === true));
+
+    // 4. wumen 详情校验（archival + minitool + wechat + ttsCompliance）
+    const wumen = await httpRequest(`${baseUrl}/api/projects/wumen`);
+    assert.equal(wumen.status, 200);
+    assert.ok(wumen.json.project.paths.archival.endsWith("wumen-archival"));
+    assert.equal(wumen.json.project.cabinets.minitool.sandboxUrl, "/sandbox/wumen/");
+    assert.equal(wumen.json.project.cabinets.wechatSticker.pureCopyText, "01｜午门全景｜1922年");
+    assert.equal(wumen.json.project.cabinets.wechatSticker.draftStatus, "draft_saved");
+    assert.equal(wumen.json.project.ttsCompliance.violationCount, 2);
+
+    // 5. 烹饪双画幅独立 designTokens（16:9 坐标绝不越界）与读速违规
+    const cook = await httpRequest(`${baseUrl}/api/projects/beijing-shuan-yangrou`);
+    assert.equal(cook.json.project.skill, "cooking-process-video");
+    assert.ok(cook.json.project.profiles["9x16"]);
+    assert.ok(cook.json.project.profiles["16x9"]);
+    assert.equal(cook.json.project.profiles["16x9"].designTokens.canvas.width, 1920);
+    assert.equal(cook.json.project.profiles["16x9"].designTokens.canvas.height, 1080);
+    assert.ok(cook.json.project.profiles["16x9"].designTokens.safe.subtitle[1] <= 1080);
+    assert.ok(cook.json.project.profiles["16x9"].designTokens.safe.bottomClear[1] <= 1080);
+    assert.ok(cook.json.project.profiles["9x16"].designTokens.canvas.height === 1920);
+    assert.equal(cook.json.project.ttsCompliance.violationCount, 1);
+
+    // 5b. 旧片与现代项目门禁状态一致性（needs_user 必须与 pendingGates 严格对应）
+    const oldYucong = await httpRequest(`${baseUrl}/api/projects/old-yucong`);
+    assert.equal(oldYucong.json.project.pendingGates.length, 0);
+    assert.equal(oldYucong.json.project.steps.some((s) => s.status === "needs_user"), false);
+    const wumenPendingScopes = new Set(wumen.json.project.pendingGates.map((g) => g.scope));
+    for (const st of wumen.json.project.steps) {
+      if (st.status === "needs_user") {
+        assert.ok(wumenPendingScopes.has(st.gateScope), `step ${st.id} needs_user without matching pendingGate`);
+      }
+    }
+
+    // 6. 安全边界：无 CSRF 403、敏感文件 403、目录穿越 403
+    const noCsrf = await httpRequest(`${baseUrl}/api/roots`, { method: "POST", json: { path: tmp } });
+    assert.equal(noCsrf.status, 403);
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=wumen&path=.env`)).status, 403);
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=wumen&path=${encodeURIComponent("公众号贴图/微信回执.json")}`)).status, 403);
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=wumen&path=../old-yucong/output/yucong-v1.mp4`)).status, 403);
+
+    // 7. Range 206 视频流与沙盒 CSP
+    const rangeRes = await httpGet(`${baseUrl}/api/media?root=wumen&path=output/wumen-v1.mp4`, { Range: "bytes=0-9" });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.body.toString(), "0123456789");
+    assert.match(rangeRes.headers["content-range"], /^bytes 0-9\/36$/);
+
+    const sandboxRes = await httpGet(`${baseUrl}/sandbox/wumen/`);
+    assert.equal(sandboxRes.status, 200);
+    assert.match(sandboxRes.body.toString(), /wumen sandbox/);
+    assert.ok(sandboxRes.headers["content-security-policy"]);
+
+    // 8. 旧片拒绝写操作 + 零改动校验
+    const legacyReject = await httpRequest(`${baseUrl}/api/projects/old-yucong/gates/decide`, {
+      method: "POST",
+      headers: { "x-workbench-csrf": csrf },
+      json: { scope: "C01", action: "approve" },
+    });
+    assert.equal(legacyReject.status, 400);
+    assert.equal(legacyReject.json.error, "legacy_project_read_only");
+    assert.deepEqual(snapshotDirTree(legacyDir), legacyBefore);
+
+    // 9. 双模式独立会话立项
+    const l1 = await httpRequest(`${baseUrl}/api/projects/launch`, {
+      method: "POST",
+      headers: { "x-workbench-csrf": csrf },
+      json: { skill: "scenic-history-video", brief: "北京正阳门", slug: "zhengyangmen", mode: "pm", hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
+    });
+    assert.equal(l1.status, 200);
+    const l2 = await httpRequest(`${baseUrl}/api/projects/launch`, {
+      method: "POST",
+      headers: { "x-workbench-csrf": csrf },
+      json: { skill: "artifact-teardown-video", brief: "铜编钟", slug: "bianzhong", mode: "direct", hostId: "codex", modelId: "gpt-6.3-astra", effort: "high" },
+    });
+    assert.equal(l2.status, 200);
+    assert.notEqual(l1.json.sessionId, l2.json.sessionId);
+
+    // 10. 门禁打回与批准闭环（若 scripts/wb_sign.py 已落盘则验证落签）
+    const rej = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
+      method: "POST",
+      headers: { "x-workbench-csrf": csrf },
+      json: { scope: "C02", action: "reject", note: "第 2100 帧字幕偏右" },
+    });
+    assert.equal(rej.status, 200);
+    assert.equal(rej.json.sentToSession, true);
+
+    if (fs.existsSync(path.resolve("scripts/wb_sign.py"))) {
+      const appRes = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
+        method: "POST",
+        headers: { "x-workbench-csrf": csrf },
+        json: { scope: "C02", action: "approve", signature: sigC02 },
+      });
+      assert.equal(appRes.status, 200, JSON.stringify(appRes.json));
+      assert.equal(fs.existsSync(path.join(wumenDir, "reviews", "C02-user.json")), true);
+
+      const musicRes = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
+        method: "POST",
+        headers: { "x-workbench-csrf": csrf },
+        json: { scope: "music-0", action: "approve", signature: "b".repeat(64) },
+      });
+      assert.equal(musicRes.status, 200, JSON.stringify(musicRes.json));
+      const musicMd = fs.readFileSync(path.join(wumenDir, "reviews", "music-0-user.md"), "utf8");
+      assert.match(musicMd, /^同意使用本片的配乐\r?\n/);
+    }
+
+    // 11. 验证 orca 调用记录含两个独立 launch 与 send
+    const calls = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+    const launches = calls.filter((a) => a[0] === "agent" && a[1] === "launch");
+    assert.equal(launches.length, 2);
+    assert.ok(launches[0].includes(process.env.WORKBENCH_PM_WORKSPACE || "folder:pm-workspace"));
+    assert.ok(launches[1].some((a) => a.startsWith("path:")));
+
+    // 12. 验证旧片目录在全流程结束后仍 100% 零改动
+    assert.deepEqual(snapshotDirTree(legacyDir), legacyBefore);
+  } finally {
+    await app.close();
+  }
+
+  // 13. 外置盘卸载离线降级测试：移除 external 根目录并重启同库实例
+  fs.rmSync(travelRoot, { recursive: true, force: true });
+  fs.rmSync(minitoolRoot, { recursive: true, force: true });
+  const appOffline = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr2 = await appOffline.listen();
+  try {
+    const offList = await httpRequest(`http://${addr2.host}:${addr2.port}/api/projects?refresh=1`);
+    assert.equal(offList.status, 200);
+    assert.equal(offList.json.externalVolumeMounted, false);
+    const cachedWumen = offList.json.projects.find((p) => p.slug === "wumen");
+    assert.ok(cachedWumen, "external project should survive via SQLite cache");
+    assert.equal(cachedWumen.cachedOffline, true);
+  } finally {
+    await appOffline.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevOrca === undefined) delete process.env.WORKBENCH_ORCA_BIN;
+    else process.env.WORKBENCH_ORCA_BIN = prevOrca;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("双画幅、三类双语回执、长文与图文、三馆优先和离线快照", async (t) => {
+  const tmp = fixtureDir("wb-matrix-");
+  const root = path.join(tmp, "video");
+  const tools = path.join(tmp, "xhs-minitools");
+  const dataDir = path.join(tmp, "data");
+  const { stubPath, logFile } = createFakeOrcaStub(tmp);
+  const prev = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([
+    { path: root, kind: "video", external: true }, { path: tools, kind: "minitool", external: true },
+  ]);
+  let app;
+  t.after(async () => {
+    await app?.close();
+    if (prev === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prev;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  function file(rel, data = "fixture") {
+    const full = path.join(tmp, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    if (typeof data === "object" && !Buffer.isBuffer(data)) writeJson(full, data);
+    else fs.writeFileSync(full, data);
+  }
+  const halls = [
+    ["scenic", "tower", "古今城迹时空图集", "scenic-history-video"],
+    ["artifact", "lamp", "器物拆解博物架", "artifact-teardown-video"],
+    ["cooking", "noodle", "风味食材与炊具图鉴", "cooking-process-video"],
+  ];
+  for (const [kind, slug, , skill] of halls) {
+    const dir = `xhs-minitools/${kind}-collection`;
+    file(`${dir}/collection.json`, { pinnedSlug: kind === "scenic" ? slug : "other", exhibits: [{ slug }] });
+    file(`${dir}/exhibits/${slug}/exhibit.json`, { slug });
+    file(`${dir}/dist/index.html`, kind);
+    file(`${dir}/pack.zip`, Buffer.alloc(1024 * 1024));
+    file(`video/${slug}/.workbench/state.json`, { schema: 1, skill, slug, options: { aspect: "dual" } });
+  }
+  file("xhs-minitools/tower/index.html", "old");
+  file("xhs-minitools/sample-standalone-lamp/index.html", "standalone");
+  file("xhs-minitools/artifact-collection/dist/exhibits/lamp/index.html", "artifact exhibit");
+  file("video/old/.workbench/state.json", { schema: 1, skill: "scenic-history-video", tracks: { main: { status: "running" } } });
+  file("video/old/output/movie.mp4");
+  file("video/tower/公众号贴图/v2/cards/01.png");
+  file("video/tower/公众号贴图/微信回执.json", { article_type: "newspic", media_id: "secret-media" });
+  file("video/tower/公众号长文/口播稿.html", "<p>城门</p><script>alert(1)</script>");
+  file("video/tower/公众号长文/微信回执.json", { article_type: "news", ok: true });
+  file("video/tower/小红书主题图文/01.jpg");
+  file("video/tower/小红书主题图文/小红书回执.json", { status: "draft_saved" });
+  file("video/tower/小红书老照片图文/01.webp");
+  file("video/tower/DECISIONS.md", "| 2026-12-27 | YouTube 老照片 Shorts | 中英双语草稿已保存 | 编辑 |\n- 小红书老照片图文草稿已保存");
+  file("video/tower/youtube-drafts.json", { drafts: [
+    { kind: "main", aspect: "16:9", status: "saved", metadata: { zh: true, en: true }, token: "secret-yt" },
+    { kind: "archival", aspect: "16x9", status: "draft_saved", metadata: { zh: true, en: false } },
+    { kind: "archival", aspect: "9x16", watermarked: false, status: "failed" },
+  ] });
+  const deliverables = [];
+  for (const aspect of ["16x9", "9x16"]) {
+    for (const mark of ["无水印", "水印版"]) file(`video/tower/output/${aspect}/正片-${mark}.mp4`);
+    const video = `output/老照片-${aspect}-水印版.mp4`;
+    file("video/tower-archival/" + video);
+    deliverables.push({ path: video, duration: 60 });
+  }
+  file("video/tower-archival/render-manifest.json", { deliverables });
+  const before = snapshotDirTree(root);
+  const start = async () => {
+    app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+    const { port } = await app.listen();
+    assert.notEqual(port, 18420);
+    return `http://127.0.0.1:${port}`;
+  };
+  let origin = await start();
+  const project = async (slug) => (await httpRequest(`${origin}/api/projects/${slug}?refresh=1`)).json.project;
+  for (const route of ["/", "/styles.css", "/app.mjs", "/matrix.mjs", "/views/inspector.mjs", "/views/lightbox.mjs", "/views/slate.mjs"]) {
+    const res = await httpGet(origin + route);
+    assert.equal(res.status, 200);
+    assert.match(res.headers["content-type"], route === "/" ? /html/ : route.endsWith("css") ? /css/ : /javascript/);
+  }
+  const old = await project("old");
+  assert.equal(old.status, "running");
+  assert.deepEqual(Object.keys(old.profiles), ["9x16"]);
+  assert.equal(old.steps.some((s) => s.status === "blocked"), false);
+  for (const [kind, slug, title, skill] of halls) {
+    const p = await project(slug);
+    const mt = p.cabinets.minitool;
+    assert.equal(p.skill, skill);
+    assert.equal(mt.collection.title, title);
+    assert.equal(mt.collection.isPinned, kind === "scenic");
+    assert.equal(mt.zipUsagePct, 10);
+    assert.match((await httpGet(origin + mt.sandboxUrl)).body.toString(), new RegExp(kind));
+    assert.equal(p.cabinets.wechatArticle.enabled, kind !== "cooking");
+  }
+  assert.equal((await httpGet(origin + "/sandbox/sample-standalone-lamp/")).body.toString(), "standalone");
+  const tower = await project("tower");
+  const cab = tower.cabinets;
+  assert.equal(cab.videos.length, 6);
+  assert.equal(tower.status, "archived");
+  assert.ok(tower.tracksSummary.find((s) => s.id === "main").versions.every((v) => v.master && v.watermark));
+  assert.deepEqual(tower.profiles["16x9"].designTokens.safe.youtubeBadge, [1740, 980, 1920, 1080]);
+  assert.deepEqual(tower.profiles["16x9"].designTokens.safe.subject, [64, 108, 1856, 924]);
+  assert.deepEqual(tower.profiles["16x9"].designTokens.safe.subtitle, [936, 1016]);
+  assert.equal(tower.tracksSummary.find((s) => s.id === "archival").status, "ready");
+  assert.equal((await httpGet(origin + cab.videos.find((v) => v.track === "archival").url)).status, 200);
+  for (const post of [cab.wechatSticker, cab.wechatArticle, cab.xhsTopic, cab.xhsArchival]) {
+    assert.equal(post.draftStatus, "draft_saved");
+    if (!post.html) assert.equal(post.images.length, 1);
+  }
+  assert.deepEqual(cab.youtubeDrafts.map((v) => [v.id, v.status, v.zh, v.en]), [
+    ["main-16x9", "draft_saved", true, true], ["archival-16x9", "draft_saved", true, false], ["archival-9x16", "draft_saved", true, true],
+  ]);
+  assert.doesNotMatch(JSON.stringify(tower), /secret-yt|secret-media/);
+  assert.match((await httpGet(origin + cab.wechatArticle.html.url)).headers["content-security-policy"], /sandbox; default-src 'none'/);
+  for (const rel of ["youtube-drafts.json", "公众号长文/微信回执.json", "小红书主题图文/小红书回执.json"]) {
+    assert.equal((await httpGet(origin + "/api/media?root=tower&path=" + encodeURIComponent(rel))).status, 403);
+  }
+  assert.deepEqual(snapshotDirTree(root), before);
+  const headers = { "x-workbench-csrf": app.csrfToken };
+  const launch = (slug, options) => httpRequest(origin + "/api/projects/launch", { method: "POST", headers,
+    json: { skill: "cooking-process-video", slug, brief: "面食", hostId: "codex", options } });
+  assert.equal((await launch("dish")).status, 200);
+  assert.equal((await launch("dish-2", { wechatArticle: true })).status, 200);
+  assert.equal((await launch("dish-3", { wechatArticle: "false" })).status, 400);
+  const state = JSON.parse(fs.readFileSync(path.join(root, "dish/.workbench/state.json")));
+  assert.equal(state.options.aspect, "dual");
+  assert.equal(state.options.wechatArticle, false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "dish-2/.workbench/state.json"))).options.wechatArticle, true);
+  assert.match(fs.readFileSync(logFile, "utf8"), /双画幅预算 ×2.*关闭公众号口播长文/);
+  deliverables[1].duration = 60.01;
+  file("video/tower-archival/render-manifest.json", { deliverables });
+  await httpGet(origin + "/api/projects?refresh=1");
+  assert.equal((await project("tower")).tracksSummary.find((s) => s.id === "archival").status, "blocked");
+  await app.close();
+  app = null;
+  fs.renameSync(root, root + "-offline");
+  fs.renameSync(tools, tools + "-offline");
+  origin = await start();
+  const cached = await project("tower");
+  assert.equal(cached.cachedOffline, true);
+  assert.equal(cached.cabinets.youtubeDrafts.length, 3);
+  assert.equal(cached.cabinets.minitool.collection.isPinned, true);
+  assert.equal((await project("sample-standalone-lamp")).cachedOffline, true);
+});
+
+test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补与模板缺失", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wb-seams-"));
+  const video = path.join(tmp, "video");
+  const tools = path.join(tmp, "xhs-minitools");
+  const dataDir = path.join(tmp, "data");
+  const { stubPath, logFile } = createFakeOrcaStub(tmp);
+  const agentRoot = path.join(tmp, "agents");
+  const template = path.join(agentRoot, "references/video-production/templates/design-tokens.json");
+  const prev = { WORKBENCH_DEFAULT_ROOTS: process.env.WORKBENCH_DEFAULT_ROOTS, WORKBENCH_AGENTS_ROOT: process.env.WORKBENCH_AGENTS_ROOT };
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: video, kind: "video", external: true }, { path: tools, kind: "minitool", external: true }]);
+  process.env.WORKBENCH_AGENTS_ROOT = agentRoot;
+  function file(rel, data = "fixture") {
+    const target = path.join(video, rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, typeof data === "string" ? data : JSON.stringify(data));
+  }
+  const halls = ["scenic", "artifact", "cooking"];
+  for (const kind of halls) {
+    writeJson(path.join(tools, kind + "-collection", "collection.json"), { category: kind, exhibits: [] });
+    file(kind + "-old/output/legacy.mp4");
+  }
+  for (const dir of ["tests", "shared", "node_modules"]) fs.mkdirSync(path.join(tools, dir));
+  file("site/scenic.json", { aspect: "dual" });
+  file("site/design-tokens-16x9.json", { subtitle: { font: "本片横版" } });
+  file("object/teardown.json", { aspect: "dual" });
+  file("object/youtube-drafts.json", { drafts: [
+    { id: "main-16x9", receipt: { status: "draft_saved" } },
+    { id: "main-16x9", title: "器物 Artifact", description: "器物说明 Object details" },
+  ] });
+  file("view/render-manifest.json", { profile: "artifact", views: ["9:16", "16x9"] });
+  for (const aspect of ["9x16", "16x9"]) {
+    file(`dish/${aspect}/render-manifest.json`, { profile: "cooking-" + aspect, canvas: { fps: 24 }, total_frames: 120 });
+  }
+  file("dish/16x9/output/v1/chunk-000.mp4");
+  file("dish/9x16/output/v1/chunk_003_video.mp4");
+  file("site/youtube-drafts.json", { drafts: ["main-16x9", "archival-16x9", "archival-9x16"].map((id) =>
+    ({ id, title: "北京 | Beijing", description: "城门 City gate" })) });
+  file("site/DECISIONS.md", "YouTube Studio main-16x9 草稿已保存\nYouTube archival-16x9 draft_saved\nYouTube archival-9x16 草稿已回读");
+  file("site/公众号贴图/微信回执.json", { drafts: { abc: "private-id" }, pending: "draft/add" });
+  file("site/公众号长文/微信回执.json", { draft_id: "older-id", verified: true });
+  file("site/公众号长文/v1-abc/微信回执.json", { draft_id: "private-id", verified: false });
+  file("site/公众号长文/v1-abc/manifest.json", { title: "篇名", images: [{ src: "02.png" }, { src: "01.png" }] });
+  file("site/公众号长文/v1-abc/article.html", '<img src="02.png"><img src="../x.png"><img src="微信回执.json"><img src="secret.png"><img src="https://example.org/x.png">');
+  for (const folder of ["公众号长文", "小红书主题图文", "小红书老照片图文"]) {
+    for (const img of ["01", "02", "cover"]) file(`site/${folder}/v1-abc/${img}.png`);
+    if (folder !== "公众号长文") file(`site/${folder}/v1-abc/post.json`, { title: folder, cards: [{ file: "02.png" }, { file: "01.png" }] });
+  }
+  file("archive/scenic.json", { aspect: "dual" });
+  file("archive/render-manifest.json", { total_frames: 1860, canvas: { fps: 30 } });
+  file("archive/output/archival/v1/16x9/水印版.mp4");
+  file("archive/output/archival/v1/inputs.json", { plan: { total_frames: 1740, fps: 30 } });
+  file("archive/output/archival/v1/9x16/水印版.mp4");
+  file("archive/output/archival/v1/9x16/qc.json", { watermark_video: { nb_frames: 1710, avg_frame_rate: "30/1" } });
+  file("archive/output/archival/v2/9x16/水印版.mp4");
+  const app = createWorkbenchServer({ host: "127.0.0.1", dataDir, port: 0, orcaBin: stubPath });
+  t.after(async () => {
+    await app.close();
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const { port } = await app.listen();
+  const base = `http://127.0.0.1:${port}`;
+  const project = async (slug) => (await httpRequest(base + "/api/projects/" + slug + "?refresh=1")).json.project;
+  for (const slug of ["site", "object", "view", "dish"]) {
+    const p = await project(slug);
+    assert.equal(p.readOnlyLegacy, false);
+    assert.deepEqual(Object.keys(p.profiles), ["9x16", "16x9"]);
+    const wide = p.profiles["16x9"].designTokens;
+    assert.deepEqual(wide.safe.leftTag, [56, 760]);
+    assert.equal(wide.subtitle.size, slug === "dish" ? 36 : 42);
+    if (slug === "dish") {
+      assert.ok(p.cabinets.videos.every((v) => v.role === "chunk_preview"));
+      assert.equal(p.status, "running");
+      assert.deepEqual(wide.subtitle.xBounds, [96, 1824]);
+    } else {
+      assert.deepEqual(wide.subtitle.center, [960, 976]);
+      assert.equal(wide.subtitle.maxWidth, 1680);
+      assert.equal(wide.subtitle.maxChars, 26);
+    }
+  }
+  writeJson(template, { "artifact-16x9": { subtitle: { font: "环境模板" } } });
+  const object = await project("object");
+  assert.equal(object.tracksSummary.find((s) => s.id === "youtube").status, "done");
+  const partial = object.profiles["16x9"].designTokens;
+  assert.equal(partial.subtitle.font, "环境模板");
+  assert.equal(partial.subtitle.maxChars, 26);
+  file("dish/16x9/output/v1/clean.mp4");
+  assert.equal((await project("dish")).cabinets.videos.find((v) => v.role === "master").durationSec, 5);
+  const site = await project("site");
+  assert.equal(site.profiles["16x9"].designTokens.subtitle.font, "本片横版");
+  assert.ok(site.cabinets.youtubeDrafts.every((v) => v.zh && v.en && v.status === "draft_saved"));
+  assert.equal(site.tracksSummary.find((r) => r.id === "youtube").status, "done");
+  assert.equal(site.cabinets.wechatSticker.draftStatus, "pending");
+  assert.equal(site.cabinets.wechatArticle.draftStatus, "pending");
+  assert.doesNotMatch(JSON.stringify(site), /private-id/);
+  for (const key of ["wechatArticle", "xhsTopic", "xhsArchival"]) {
+    assert.ok(site.cabinets[key].title);
+    assert.deepEqual(site.cabinets[key].images.map((v) => v.name), ["02.png", "01.png"]);
+  }
+  const html = (await httpGet(base + site.cabinets.wechatArticle.html.url)).body.toString();
+  assert.doesNotMatch(html, /\.\.\/|微信回执|secret|example\.org/);
+  assert.equal((await httpGet(base + html.match(/src="([^"]+)"/)[1])).status, 200);
+  file("site/公众号长文/v1-abc/微信回执.json", { draft_id: "private-id", verified: true, pending: "draft/get" });
+  assert.equal((await project("site")).cabinets.wechatArticle.draftStatus, "pending");
+  const archive = (await project("archive")).cabinets.videos;
+  assert.equal(archive.find((v) => v.aspect === "16x9").durationSec, 58);
+  assert.equal(archive.find((v) => v.relPath.includes("v1/9x16")).durationSec, 57);
+  assert.equal(archive.find((v) => v.relPath.includes("v2")).durationSec, null);
+  const before = [snapshotDirTree(video), snapshotDirTree(tools)];
+  const supplement = (skill, slug) => httpRequest(base + "/api/projects/launch", {
+    method: "POST", headers: { "x-workbench-csrf": app.csrfToken },
+    json: { skill, brief: "独立单补小工具", mode: "direct", hostId: "codex",
+      options: { supplementForLegacySlug: slug, supplementKind: "minitool" } },
+  });
+  for (const skill of ["scenic-history-video", "artifact-teardown-video", "cooking-process-video"]) {
+    const kind = skill.split("-")[0];
+    const slug = kind + "-old";
+    const res = await supplement(skill, slug);
+    assert.equal(res.status, 200);
+    const hall = path.join(fs.realpathSync(tools), kind + "-collection");
+    assert.equal(res.json.projectPath, path.join(hall, "exhibits", slug));
+    assert.ok(res.json.stateDir.startsWith(dataDir + path.sep));
+    assert.ok(fs.existsSync(path.join(res.json.stateDir, ".workbench", "state.json")));
+    const call = fs.readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line).args).find((args) => args.includes("path:" + hall));
+    assert.ok(call);
+    assert.ok(call[call.indexOf("--prompt") + 1].includes(res.json.stateDir + "/.workbench"));
+  }
+  assert.equal((await supplement("scenic-history-video", "../outside")).status, 400);
+  assert.deepEqual([snapshotDirTree(video), snapshotDirTree(tools)], before);
+});

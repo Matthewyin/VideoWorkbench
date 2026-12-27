@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- VideoWorkbench macOS LaunchAgent template. Replace placeholders before copying to ~/Library/LaunchAgents/. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.video-workbench</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/path/to/VideoWorkbench/server/index.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/VideoWorkbench</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOST</key>
+    <string>127.0.0.1</string>
+    <key>PORT</key>
+    <string>18420</string>
+    <key>WORKBENCH_EXTERNAL_ROOT</key>
+    <string>/path/to/external-media</string>
+    <key>REMOTE_COMPUTE_SSH</key>
+    <string>user@render-node.local</string>
+    <key>WORKBENCH_FONT_DIR</key>
+    <string>/path/to/fonts</string>
+    <key>WORKBENCH_PM_WORKSPACE</key>
+    <string>folder:pm-workspace</string>
+    <key>WORKBENCH_AGENTS_ROOT</key>
+    <string>/path/to/.agents</string>
+    <key>ORCA_CLI_COMMAND</key>
+    <string>orca</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/path/to/VideoWorkbench/.data/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/VideoWorkbench/.data/stderr.log</string>
+</dict>
+</plist>

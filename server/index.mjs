@@ -412,8 +412,9 @@ export function createWorkbenchServer({
       const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
       const pathname = decodeURIComponent(reqUrl.pathname);
 
-      // 安全边界：Host 与 Origin 校验
-      if (!isAllowedHostHeader(req.headers.host) || !isAllowedOrigin(req.headers.origin)) {
+      // 安全边界：Host 与 Origin 校验（仅对只读 GET /sandbox/* 放行沙盒 iframe 携带的 Origin: null，/api/* 等路由继续拒绝）
+      const allowSandboxNullOrigin = req.method === "GET" && pathname.startsWith("/sandbox/") && req.headers.origin === "null";
+      if (!isAllowedHostHeader(req.headers.host) || (!allowSandboxNullOrigin && !isAllowedOrigin(req.headers.origin))) {
         return sendJson(res, 403, { ok: false, error: "origin_forbidden" });
       }
 
@@ -842,6 +843,9 @@ export function createWorkbenchServer({
         }
         return streamFileWithRange(req, res, targetReal, {
           "content-security-policy": "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; frame-ancestors 'self'",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-cache",
+          "vary": "Origin",
         });
       }
 

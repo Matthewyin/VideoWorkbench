@@ -288,6 +288,14 @@ test("scanner aggregation, legacy zero-write, offline fallback, security, range 
     assert.equal(sandboxRes.status, 200);
     assert.match(sandboxRes.body.toString(), /wumen sandbox/);
     assert.ok(sandboxRes.headers["content-security-policy"]);
+    assert.equal(sandboxRes.headers["access-control-allow-origin"], "*");
+
+    const sandboxNullOriginRes = await httpGet(`${baseUrl}/sandbox/wumen/`, { Origin: "null" });
+    assert.equal(sandboxNullOriginRes.status, 200);
+    assert.equal(sandboxNullOriginRes.headers["access-control-allow-origin"], "*");
+
+    const apiNullOriginRes = await httpGet(`${baseUrl}/api/projects`, { Origin: "null" });
+    assert.equal(apiNullOriginRes.status, 403);
 
     // 8. 旧片拒绝写操作 + 零改动校验
     const legacyReject = await httpRequest(`${baseUrl}/api/projects/old-yucong/gates/decide`, {

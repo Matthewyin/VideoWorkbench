@@ -1001,6 +1001,9 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
     for (const c of renderManifest.chunks) {
       const indOk = reviewScopes[c.id]?.independent?.decision === "APPROVED" || reviewScopes[c.id]?.independent?.decision === "PASS";
       const userOk = reviewScopes[c.id]?.user?.decision === "APPROVED";
+      // 打回后尚未重渲产生新签名的分段不再自动浮现为待拍板门禁
+      const rej = wbState?.rejectedScopes?.[c.id];
+      if (rej && (rej.signature || null) === (c.signature || null)) continue;
       if (indOk && !userOk) {
         gates.push({
           gateId: `gate-${slug}-${c.id}`,
@@ -1296,6 +1299,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
     profiles,
     steps,
     pendingGates,
+    lastRejectedGate: pendingGates.length === 0 ? (wbState?.lastRejectedGate || null) : null,
     agents: Array.isArray(wbState?.agents) ? wbState.agents : [],
     remote,
     budgets,

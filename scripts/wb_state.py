@@ -13,7 +13,19 @@ from pathlib import Path
 VALID_SKILLS = ("scenic-history-video", "artifact-teardown-video", "cooking-process-video")
 VALID_MODES = ("pm", "direct")
 PATCHABLE_KEYS = frozenset(
-    {"tracks", "orca", "pendingGate", "budgets", "remote", "title", "status", "currentStageLabel", "options"}
+    {
+        "tracks",
+        "orca",
+        "pendingGate",
+        "budgets",
+        "remote",
+        "title",
+        "status",
+        "currentStageLabel",
+        "options",
+        "lastRejectedGate",
+        "rejectedScopes",
+    }
 )
 SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 KIND_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")

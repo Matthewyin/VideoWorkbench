@@ -71,6 +71,7 @@ const ERROR_MESSAGES = {
   project_not_found: '未找到对应项目',
   custom_note_required: '选择「自定义指定」时请先在输入框填写具体方案',
   reject_note_required: '打回返修必须填写镜号或具体修改意见',
+  csrf_invalid: '页面安全令牌已刷新，请重试',
 };
 
 function formatApiError(data, status) {
@@ -91,14 +92,15 @@ function formatApiError(data, status) {
 }
 
 async function requestJson(url, options = {}) {
-  const method = (options.method || 'GET').toUpperCase();
-  const headers = { ...(options.headers || {}) };
+  const { _csrfRetried = false, ...fetchOptions } = options;
+  const method = (fetchOptions.method || 'GET').toUpperCase();
+  const headers = { ...(fetchOptions.headers || {}) };
   if (method !== 'GET' && method !== 'HEAD') {
     headers['content-type'] = 'application/json';
     if (csrfToken) headers['x-workbench-csrf'] = csrfToken;
   }
   const resp = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     method,
     headers,
   });
@@ -107,6 +109,18 @@ async function requestJson(url, options = {}) {
     data = await resp.json();
   } catch {
     data = { ok: false, error: `HTTP ${resp.status}` };
+  }
+  if (
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    resp.status === 403 &&
+    data?.error === 'csrf_invalid' &&
+    !_csrfRetried &&
+    csrfToken
+  ) {
+    // 后台热重启等导致内存外令牌更新时，透明刷新一次 CSRF 并重发原请求
+    await apiBootstrap();
+    return requestJson(url, { ...fetchOptions, _csrfRetried: true });
   }
   if (!resp.ok || data?.ok === false) {
     const err = new Error(formatApiError(data, resp.status));
@@ -130,13 +144,13 @@ export async function apiAgents(refresh = false) {
 }
 
 // 3. 项目列表
-export async function apiProjects() {
-  return requestJson('/api/projects');
+export async function apiProjects(refresh = false) {
+  return requestJson(refresh ? '/api/projects?refresh=1' : '/api/projects');
 }
 
 // 4. 项目详情
-export async function apiProjectDetail(slug) {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}`);
+export async function apiProjectDetail(slug, refresh = false) {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}${refresh ? '?refresh=1' : ''}`);
 }
 
 // 4b. 按需拉取项目专属 Orca 会话消息

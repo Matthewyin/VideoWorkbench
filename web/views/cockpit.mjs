@@ -13,6 +13,9 @@ import {
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
 
+// 暂存各门禁正在编辑的意见与选项草稿，防止 SSE 重绘冲刷用户输入
+const gateDrafts = new Map();
+
 function buildSteps(project) {
   if (Array.isArray(project?.steps) && project.steps.length > 0) {
     return project.steps;
@@ -104,7 +107,7 @@ function gateApproveLabel(kind, isCustom) {
   return '';
 }
 
-function renderGatePanel(project, gate) {
+function renderGatePanel(project, gate, draft = null) {
   if (project?.readOnlyLegacy && !gate) {
     return `
       <div class="wb-right-section">
@@ -115,6 +118,17 @@ function renderGatePanel(project, gate) {
   }
 
   if (!gate) {
+    const rej = project?.lastRejectedGate;
+    if (rej) {
+      return `
+        <div class="wb-right-section">
+          <h2 class="wb-h2">已打回返修，等待主控处理</h2>
+          <p class="wb-subtext">打回节点：${escapeHtml(rej.scope)} · 当前阶段：${escapeHtml(project?.currentStageLabel || statusLabel(project?.status))}</p>
+          <div class="wb-feedback is-warn" style="margin-top:10px;">已投递返修意见：${escapeHtml(rej.note)}</div>
+          <p class="wb-subtext" style="margin-top:8px;">主控会话正在按上述要求调整，完成后将在此自动亮起新的待拍板卡片，无需重复提交。</p>
+        </div>
+      `;
+    }
     return `
       <div class="wb-right-section">
         <h2 class="wb-h2">当前无阻塞拍板门禁</h2>
@@ -126,48 +140,58 @@ function renderGatePanel(project, gate) {
   let customControls = '';
   const canonicalText = gate.canonicalApproveText || canonicalApproveFallback(gate.scope);
   let approveBtnLabel = canonicalText;
-  let defaultCustom = false;
+  let isCustom = false;
 
   if (gate.kind === 'provider_selection') {
     const models = Array.isArray(gate.candidateModels) ? gate.candidateModels : [];
-    defaultCustom = models.length === 0;
+    const validChoices = models.map((_, i) => String(i)).concat(['__custom__']);
+    const fallbackChoice = models.length === 0 ? '__custom__' : '0';
+    const selectedChoice = validChoices.includes(draft?.choice) ? draft.choice : fallbackChoice;
+    isCustom = selectedChoice === '__custom__';
     customControls = `
       <div style="margin:10px 0;">
         ${models.map((m, i) => `
           <label class="wb-radio-option">
-            <input type="radio" name="wbGateModel" value="${i}" ${i === 0 ? 'checked' : ''}>
+            <input type="radio" name="wbGateModel" value="${i}" ${selectedChoice === String(i) ? 'checked' : ''}>
             <strong>${escapeHtml(m.agent || '')} · ${escapeHtml(m.model || '')}</strong>
             <div class="wb-subtext">${escapeHtml(m.providerFamily || 'other')} · 强度 ${escapeHtml(m.effort || 'default')}${m.costHint ? ` · ${escapeHtml(m.costHint)}` : ''}</div>
           </label>
         `).join('')}
         <label class="wb-radio-option">
-          <input type="radio" name="wbGateModel" value="__custom__" ${defaultCustom ? 'checked' : ''}>
+          <input type="radio" name="wbGateModel" value="__custom__" ${isCustom ? 'checked' : ''}>
           <strong>自定义指定</strong>
           <div class="wb-subtext">不采用上方预设组合，按下方输入框填写的方案执行</div>
         </label>
       </div>
     `;
-    approveBtnLabel = gateApproveLabel(gate.kind, defaultCustom);
+    approveBtnLabel = gateApproveLabel(gate.kind, isCustom);
   } else if (gate.kind === 'route_selection') {
     const routes = Array.isArray(gate.routeOptions) ? gate.routeOptions : [];
-    defaultCustom = routes.length === 0;
+    const routeValues = routes.map((opt, i) => String(opt.id || opt.value || String(i)));
+    const validChoices = routeValues.concat(['__custom__']);
+    const fallbackChoice = routes.length === 0 ? '__custom__' : routeValues[0];
+    const selectedChoice = validChoices.includes(draft?.choice) ? draft.choice : fallbackChoice;
+    isCustom = selectedChoice === '__custom__';
     customControls = `
       <div style="margin:10px 0;">
-        ${routes.map((opt, i) => `
+        ${routes.map((opt, i) => {
+          const val = routeValues[i];
+          return `
           <label class="wb-radio-option">
-            <input type="radio" name="wbGateRoute" value="${escapeHtml(opt.id || opt.value || String(i))}" ${i === 0 ? 'checked' : ''}>
+            <input type="radio" name="wbGateRoute" value="${escapeHtml(val)}" ${selectedChoice === val ? 'checked' : ''}>
             <strong>${escapeHtml(opt.title || opt.label || `路线 ${i + 1}`)}</strong>
             <div class="wb-subtext">${escapeHtml(opt.summary || opt.description || '')}</div>
           </label>
-        `).join('')}
+        `;
+        }).join('')}
         <label class="wb-radio-option">
-          <input type="radio" name="wbGateRoute" value="__custom__" ${defaultCustom ? 'checked' : ''}>
+          <input type="radio" name="wbGateRoute" value="__custom__" ${isCustom ? 'checked' : ''}>
           <strong>自定义指定</strong>
           <div class="wb-subtext">不采用上方预设路线，按下方输入框填写的方向执行</div>
         </label>
       </div>
     `;
-    approveBtnLabel = gateApproveLabel(gate.kind, defaultCustom);
+    approveBtnLabel = gateApproveLabel(gate.kind, isCustom);
   } else if (gate.kind === 'external_qr') {
     customControls = gate.qrImageUrl
       ? `<img class="wb-qr-img" src="${escapeHtml(gate.qrImageUrl)}" alt="扫码预览二维码">`
@@ -178,7 +202,7 @@ function renderGatePanel(project, gate) {
     approveBtnLabel = '已完成登录验证，继续回读';
   }
 
-  const notePlaceholder = gateNotePlaceholder(gate.kind, defaultCustom);
+  const notePlaceholder = gateNotePlaceholder(gate.kind, isCustom);
 
   const artifactsText = Array.isArray(gate.artifacts)
     ? gate.artifacts
@@ -197,7 +221,7 @@ function renderGatePanel(project, gate) {
       <p class="wb-subtext">${escapeHtml(gate.description || '确认后将通过 wb_sign.py 原子写入签名凭证并唤醒专属 Orca 会话继续推进。')}</p>
       ${artifactsLine}
       ${customControls}
-      <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}"></textarea>
+      <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}">${escapeHtml(draft?.note || '')}</textarea>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
       <div class="wb-btn-row">
         <button type="button" class="wb-btn-danger" id="gateRejectBtn" style="flex:1;">打回返修</button>
@@ -422,6 +446,13 @@ export function renderCockpit(container, project, uiState, callbacks) {
     uiState.activeStepId = activeStep?.id || '';
   }
   const activeGate = findActiveGate(project, activeStep);
+  const draftKey = activeGate ? `${project.slug}:${activeGate.gateId}` : '';
+  const activeDraft = draftKey ? (gateDrafts.get(draftKey) || null) : null;
+  // 重绘前记录输入框焦点与选区，避免 SSE 刷新打断正在输入的打回意见
+  const prevActive = document.activeElement;
+  const restoreNoteFocus = prevActive?.id === 'gateNote'
+    ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
+    : null;
 
   const spineSteps = steps.filter((s) => s.group !== 'branch');
   const branchSteps = steps.filter((s) => s.group === 'branch');
@@ -481,7 +512,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
     <div class="wb-pane-stage" id="inspectorMount"></div>
 
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
-      ${renderGatePanel(project, activeGate)}
+      ${renderGatePanel(project, activeGate, activeDraft)}
       ${renderAgentsBlock(project)}
       ${renderRemoteBlock(project)}
       ${renderBudgetBlock(project)}
@@ -555,13 +586,26 @@ export function renderCockpit(container, project, uiState, callbacks) {
     fbEl.classList.remove('is-warn', 'is-error');
   };
 
-  if (activeGate && (activeGate.kind === 'provider_selection' || activeGate.kind === 'route_selection')) {
-    const radioName = activeGate.kind === 'provider_selection' ? 'wbGateModel' : 'wbGateRoute';
-    container.querySelectorAll(`input[name="${radioName}"]`).forEach((radio) => {
+  const radioNameForGate = activeGate?.kind === 'provider_selection'
+    ? 'wbGateModel'
+    : activeGate?.kind === 'route_selection'
+      ? 'wbGateRoute'
+      : '';
+  const saveGateDraft = () => {
+    if (!draftKey) return;
+    const picked = radioNameForGate
+      ? (container.querySelector(`input[name="${radioNameForGate}"]:checked`)?.value ?? null)
+      : null;
+    gateDrafts.set(draftKey, { note: noteInput?.value ?? '', choice: picked });
+  };
+
+  if (activeGate && radioNameForGate) {
+    container.querySelectorAll(`input[name="${radioNameForGate}"]`).forEach((radio) => {
       radio.addEventListener('change', () => {
         const isCustom = radio.value === '__custom__';
         if (approveBtn) approveBtn.textContent = gateApproveLabel(activeGate.kind, isCustom);
         if (noteInput) noteInput.placeholder = gateNotePlaceholder(activeGate.kind, isCustom);
+        saveGateDraft();
         // 切换任一单选项时都清除旧警告或错误提示，避免残留上一选项的状态反馈
         clearGateFb(false);
         if (isCustom) {
@@ -569,9 +613,20 @@ export function renderCockpit(container, project, uiState, callbacks) {
         }
       });
     });
-    noteInput?.addEventListener('input', () => {
+  }
+  if (activeGate && noteInput) {
+    noteInput.addEventListener('input', () => {
+      saveGateDraft();
       if (noteInput.value.trim()) clearGateFb(true);
     });
+    if (restoreNoteFocus) {
+      noteInput.focus();
+      try {
+        noteInput.setSelectionRange(restoreNoteFocus.start, restoreNoteFocus.end);
+      } catch {
+        // 忽略不支持光标恢复的环境异常
+      }
+    }
   }
 
   if (approveBtn && activeGate) {
@@ -619,6 +674,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
       approveBtn.disabled = true;
       try {
         await apiDecideGate(project.slug, payload);
+        if (draftKey) gateDrafts.delete(draftKey);
         showGateFb('已完成落签并通知专属会话推进下一步', 'ok');
         showToast('门禁已拍板', 'ok');
         callbacks.onRefresh();
@@ -646,6 +702,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
           action: 'reject',
           note,
         });
+        if (draftKey) gateDrafts.delete(draftKey);
         showGateFb('已记录返修意见并投递至专属会话', 'warn');
         showToast('已打回返修', 'ok');
         callbacks.onRefresh();

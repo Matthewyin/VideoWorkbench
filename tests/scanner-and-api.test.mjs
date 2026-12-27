@@ -951,3 +951,191 @@ test("选型门禁「自定义指定」校验、消息防冲突与落盘闭环",
   assert.equal("selectedModel" in selectEvents[0].payload, false);
   assert.equal("selectedOption" in selectEvents[1].payload, false);
 });
+
+test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启持久化", async (t) => {
+  const tmp = fixtureDir("wb-reject-csrf-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath } = createFakeOrcaStub(binDir);
+  const failSendFlag = path.join(binDir, "fail-send");
+  const patchedStub = fs.readFileSync(stubPath, "utf8").replace(
+    'else if (args[0] === "agent" && args[1] === "send") {',
+    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "orca_send_down" })); process.exit(1); }`,
+  );
+  fs.writeFileSync(stubPath, patchedStub, { mode: 0o755 });
+
+  const projDir = path.join(travelRoot, "projects", "rework-site");
+  const sigV1 = "1".repeat(64);
+  const sigV2 = "2".repeat(64);
+  writeJson(path.join(projDir, "render-manifest.json"), {
+    schema: 1,
+    profile: "scenic",
+    chunks: [{ id: "C01", state: "rendered", signature: sigV1 }],
+  });
+  writeJson(path.join(projDir, "reviews", "C01-independent.json"), {
+    scope: "C01",
+    role: "independent",
+    decision: "APPROVED",
+    signature: sigV1,
+  });
+  const initGate = {
+    gateId: "gate-rework-voice",
+    kind: "engine_approval",
+    scope: "voice",
+    signature: sigV1,
+    title: "Step 2 · 口播配音待拍板",
+  };
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "rework-site",
+    title: "打回返修测试片",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: "orca_session_id:33333333-4444-5555-6666-777777777777", pmChatId: "33333333-4444-5555-6666-777777777777" },
+    pendingGate: initGate,
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevOrca = process.env.WORKBENCH_ORCA_BIN;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: true }]);
+  process.env.WORKBENCH_ORCA_BIN = stubPath;
+
+  let app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  let addr = await app.listen();
+  let baseUrl = `http://${addr.host}:${addr.port}`;
+  const firstCsrf = app.csrfToken;
+
+  t.after(async () => {
+    await app?.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevOrca === undefined) delete process.env.WORKBENCH_ORCA_BIN;
+    else process.env.WORKBENCH_ORCA_BIN = prevOrca;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 校验 CSRF 持久化文件存在且权限为 0600
+  const csrfFile = path.join(dataDir, "csrf-token");
+  assert.equal(fs.existsSync(csrfFile), true);
+  assert.match(firstCsrf, /^[0-9a-f]{48}$/);
+  assert.equal(fs.readFileSync(csrfFile, "utf8").trim(), firstCsrf);
+  assert.equal(fs.statSync(csrfFile).mode & 0o777, 0o600);
+
+  const headers = { "x-workbench-csrf": firstCsrf };
+
+  // 1. 打回意见为空返回 400 且带中文提示
+  const emptyReject = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: "   " },
+  });
+  assert.equal(emptyReject.status, 400);
+  assert.equal(emptyReject.json.error, "reject_note_required");
+  assert.ok(emptyReject.json.message);
+
+  // 2. orca agent send 失败返回 502 且 pendingGate 保持原样不丢失
+  fs.writeFileSync(failSendFlag, "1");
+  const failReject = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: "第三句语气过快" },
+  });
+  assert.equal(failReject.status, 502);
+  assert.equal(failReject.json.ok, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, initGate);
+  assert.equal(fs.existsSync(path.join(projDir, "DECISIONS.md")), false);
+  fs.unlinkSync(failSendFlag);
+
+  // 3. 预热 1500ms 扫描缓存后立即打回 wbState.pendingGate，验证无 ?refresh=1 的紧邻 GET 不返回旧缓存
+  const warmBoot = await httpRequest(`${baseUrl}/api/bootstrap`);
+  assert.equal(warmBoot.status, 200);
+  const voiceNote = "第三句语气过快，停顿加长半拍";
+  const okRejectVoice = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: voiceNote },
+  });
+  assert.equal(okRejectVoice.status, 200);
+  // 不带 ?refresh=1 立刻读取详情与列表，确保旧缓存已在写返回前失效
+  // 注意：本夹具存在独立审已过但未签的 C01，因此此处会直接从 voice 切换为新浮现的 C01，而不应残留已打回的 voice 门禁
+  const stateAfterVoice = JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8"));
+  assert.equal(stateAfterVoice.pendingGate, null);
+  assert.equal(stateAfterVoice.status, "running");
+  assert.equal(stateAfterVoice.lastRejectedGate.note, voiceNote);
+  assert.equal(stateAfterVoice.rejectedScopes.voice.signature, sigV1);
+  assert.ok(fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8").includes(voiceNote));
+
+  // 4. 无 pendingGate 时独立审通过的 C01 自动浮现；打回后同签名旧分段不再死灰复燃
+  const detailImmediateVoice = (await httpRequest(`${baseUrl}/api/projects/rework-site`)).json.project;
+  assert.equal(detailImmediateVoice.pendingGates.some((g) => g.scope === "voice"), false);
+  const detailWithC01 = (await httpRequest(`${baseUrl}/api/projects/rework-site?refresh=1`)).json.project;
+  assert.equal(detailWithC01.pendingGates.length, 1);
+  assert.equal(detailWithC01.pendingGates[0].scope, "C01");
+  assert.equal(detailWithC01.status, "needs_user");
+  assert.equal(detailWithC01.lastRejectedGate, null);
+
+  // 再次预热 1500ms 缓存，打回 C01 后立刻发起无 ?refresh=1 的 GET 详情与列表
+  assert.equal((await httpRequest(`${baseUrl}/api/bootstrap`)).status, 200);
+  const c01Note = "C01 第 120 帧字幕遮挡主体";
+  const okRejectC01 = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { gateId: "gate-rework-site-C01", scope: "C01", action: "reject", note: c01Note },
+  });
+  assert.equal(okRejectC01.status, 200);
+
+  const detailAfterC01 = (await httpRequest(`${baseUrl}/api/projects/rework-site`)).json.project;
+  const listAfterC01 = (await httpRequest(`${baseUrl}/api/projects`)).json.projects.find((p) => p.slug === "rework-site");
+  assert.equal(detailAfterC01.pendingGates.length, 0);
+  assert.equal(detailAfterC01.status, "running");
+  assert.equal(detailAfterC01.lastRejectedGate.note, c01Note);
+  assert.equal(detailAfterC01.lastRejectedGate.scope, "C01");
+  assert.equal(listAfterC01.pendingGatesCount, 0);
+  assert.equal(listAfterC01.status, "running");
+
+  // 5. 分段重渲产生新 signature 后，门禁重新浮现为 needs_user 且 lastRejectedGate 自动让位
+  writeJson(path.join(projDir, "render-manifest.json"), {
+    schema: 1,
+    profile: "scenic",
+    chunks: [{ id: "C01", state: "rendered", signature: sigV2 }],
+  });
+  const detailReappeared = (await httpRequest(`${baseUrl}/api/projects/rework-site?refresh=1`)).json.project;
+  assert.equal(detailReappeared.pendingGates.length, 1);
+  assert.equal(detailReappeared.pendingGates[0].scope, "C01");
+  assert.equal(detailReappeared.pendingGates[0].signature, sigV2);
+  assert.equal(detailReappeared.status, "needs_user");
+  assert.equal(detailReappeared.lastRejectedGate, null);
+
+  // 6. 重启同一 dataDir 实例，原 CSRF token 仍有效；缺失或错误 token 仍返回 403 csrf_invalid
+  await app.close();
+  app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  addr = await app.listen();
+  baseUrl = `http://${addr.host}:${addr.port}`;
+  assert.equal(app.csrfToken, firstCsrf);
+
+  const missingCsrf = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+  });
+  assert.equal(missingCsrf.status, 403);
+  assert.equal(missingCsrf.json.error, "csrf_invalid");
+
+  const wrongCsrf = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers: { "x-workbench-csrf": "0".repeat(48) },
+    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+  });
+  assert.equal(wrongCsrf.status, 403);
+  assert.equal(wrongCsrf.json.error, "csrf_invalid");
+
+  const okAfterRestart = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
+    method: "POST",
+    headers: { "x-workbench-csrf": firstCsrf },
+    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+  });
+  assert.equal(okAfterRestart.status, 200, JSON.stringify(okAfterRestart.json));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).lastRejectedGate, null);
+});

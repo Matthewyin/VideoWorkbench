@@ -276,6 +276,26 @@ function buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot
   return `${parts.join("；")}\n\n需求：${brief}${wbGuide}`;
 }
 
+function loadOrCreateCsrfToken(dataDir) {
+  const tokenPath = path.join(dataDir, "csrf-token");
+  try {
+    if (fs.existsSync(tokenPath)) {
+      const existing = fs.readFileSync(tokenPath, "utf8").trim();
+      if (/^[0-9a-f]{48}$/.test(existing)) return existing;
+    }
+  } catch {
+    // 读取失败时回退生成新令牌
+  }
+  const generated = crypto.randomBytes(24).toString("hex");
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(tokenPath, generated, { mode: 0o600 });
+  } catch {
+    // 写入失败仍保留内存令牌确保服务可用
+  }
+  return generated;
+}
+
 export function createWorkbenchServer({
   repoRoot = REPO_ROOT,
   dataDir = process.env.WORKBENCH_DATA_DIR || path.join(REPO_ROOT, ".data"),
@@ -291,7 +311,7 @@ export function createWorkbenchServer({
   const orcaBridge = createOrcaBridge({ orcaBin });
   const gateSigner = createGateSigner({ repoRoot });
   const remoteProbe = createRemoteProbe();
-  const csrfToken = crypto.randomBytes(24).toString("hex");
+  const csrfToken = loadOrCreateCsrfToken(dataDir);
   const webRoot = path.join(repoRoot, "web");
 
   let lastScan = null;
@@ -321,6 +341,8 @@ export function createWorkbenchServer({
   }
 
   function scheduleRefreshBroadcast(reason = "fs_change") {
+    // 写后立即失效扫描缓存，确保紧随其后的无 refresh 参数 GET 读取最新磁盘状态
+    lastScanAt = 0;
     if (broadcastTimer) clearTimeout(broadcastTimer);
     broadcastTimer = setTimeout(() => {
       try {
@@ -440,6 +462,7 @@ export function createWorkbenchServer({
       if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE") {
         const token = req.headers["x-workbench-csrf"];
         if (!token || token !== csrfToken) {
+          logServerError(req, pathname, 403, "-", "csrf_invalid");
           return sendJson(res, 403, { ok: false, error: "csrf_invalid" });
         }
       }
@@ -712,7 +735,7 @@ export function createWorkbenchServer({
           }
 
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.patchState(projectDir, { pendingGate: null });
+            await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
             await gateSigner.recordEvent(projectDir, "gate_approved", { scope, ref: refId, decisionText: phrase });
           }
 
@@ -721,17 +744,59 @@ export function createWorkbenchServer({
         }
 
         if (action === "reject") {
-          if (!note || !String(note).trim()) {
+          const cleanNote = String(note || "").trim();
+          if (!cleanNote) {
             logServerError(req, pathname, 400, slug, "reject_note_required");
-            return sendJson(res, 400, { ok: false, error: "reject_note_required" });
+            return sendJson(res, 400, {
+              ok: false,
+              error: "reject_note_required",
+              message: "打回返修必须填写镜号或具体修改意见",
+            });
           }
-          const reworkText = `【打回返修 · ${scope}】${String(note).trim()}`;
-          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.recordEvent(projectDir, "gate_rejected", { scope, note: String(note).trim() });
-          }
+          const reworkText = `【打回返修 · ${scope}】${cleanNote}`;
           let sendRes = null;
           if (sessionId) {
             sendRes = await orcaBridge.sendMessage(sessionId, reworkText);
+            if (!sendRes.ok) {
+              const errMsg = sendRes.error || "orca_send_failed";
+              logServerError(req, pathname, 502, slug, errMsg);
+              return sendJson(res, 502, { ok: false, error: errMsg });
+            }
+          }
+          appendDecisionRow(projectDir, {
+            scope,
+            decision: reworkText,
+            decider: "user (workbench)",
+            note: "rejected",
+          });
+          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
+            const matchedGate = (proj.pendingGates || []).find((g) => g.scope === scope) || null;
+            const rejectedSig = signature || matchedGate?.signature || null;
+            const rejectedGateId = body.gateId || matchedGate?.gateId || null;
+            const stageLabel = `${scope} · 已打回返修，等待主控处理`;
+            const rejectedAt = new Date().toISOString();
+            await gateSigner.patchState(projectDir, {
+              pendingGate: null,
+              status: "running",
+              currentStageLabel: stageLabel,
+              tracks: { main: { status: "running", stage: stageLabel } },
+              lastRejectedGate: {
+                scope,
+                gateId: rejectedGateId,
+                note: cleanNote,
+                signature: rejectedSig,
+                rejectedAt,
+              },
+              rejectedScopes: {
+                [scope]: { signature: rejectedSig, note: cleanNote, rejectedAt },
+              },
+            });
+            await gateSigner.recordEvent(projectDir, "gate_rejected", {
+              scope,
+              gateId: rejectedGateId,
+              note: cleanNote,
+              rejectedAt,
+            });
           }
           scheduleRefreshBroadcast("gate_rejected");
           return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });
@@ -770,7 +835,7 @@ export function createWorkbenchServer({
             note: isCustom ? "custom" : (selectedOption || ""),
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.patchState(projectDir, { pendingGate: null });
+            await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
             await gateSigner.recordEvent(
               projectDir,
               action,

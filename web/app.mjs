@@ -174,7 +174,7 @@ function renderActiveView() {
       state.mode = 'cockpit';
       renderActiveView();
     },
-    onRefresh: () => loadDetail(state.activeSlug),
+    onRefresh: () => refreshAll(true),
     onRefreshAll: () => refreshAll(),
     onRefreshAgents: () => loadAgents(true),
     onLaunchModeChange: (m) => {
@@ -222,14 +222,14 @@ async function loadAgents(force = false) {
   }
 }
 
-async function loadDetail(slug) {
+async function loadDetail(slug, refresh = false) {
   if (!slug) {
     state.activeDetail = null;
     renderActiveView();
     return;
   }
   try {
-    const res = await apiProjectDetail(slug);
+    const res = await apiProjectDetail(slug, refresh);
     if (state.activeSlug === slug) {
       if (state.activeDetail?.slug !== slug) {
         state.aspect = res.project?.tracksSummary?.find((t) => t.id === 'main')?.versions?.[0]?.aspect ||
@@ -254,9 +254,9 @@ async function selectProject(slug) {
   await loadDetail(slug);
 }
 
-async function refreshAll() {
+async function refreshAll(refresh = false) {
   try {
-    const [boot, projRes] = await Promise.all([apiBootstrap(), apiProjects()]);
+    const [boot, projRes] = await Promise.all([apiBootstrap(), apiProjects(refresh)]);
     state.bootstrap = boot;
     state.externalVolumeMounted = projRes.externalVolumeMounted ?? boot.externalVolumeMounted ?? true;
     state.projects = Array.isArray(projRes.projects) ? projRes.projects : [];
@@ -264,7 +264,7 @@ async function refreshAll() {
       state.activeSlug = state.projects[0]?.slug || '';
     }
     if (state.activeSlug) {
-      await loadDetail(state.activeSlug);
+      await loadDetail(state.activeSlug, refresh);
     } else {
       state.activeDetail = null;
       renderActiveView();
@@ -316,11 +316,18 @@ async function init() {
   await refreshAll();
   // 后台异步探测可用 Agent 宿主与模型，不阻塞首屏
   loadAgents(false);
+  let snapshotSeen = false;
   subscribeEvents({
     onSnapshot: (data) => {
       if (data?.externalVolumeMounted != null) {
         state.externalVolumeMounted = data.externalVolumeMounted;
         renderTopbar();
+      }
+      // 断线重连收到新 snapshot 时补刷一次，防止重连期间遗漏广播
+      if (snapshotSeen) {
+        scheduleRefresh();
+      } else {
+        snapshotSeen = true;
       }
     },
     onProjectUpdated: (data) => {

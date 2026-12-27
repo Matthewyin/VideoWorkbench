@@ -60,6 +60,34 @@ export async function copyText(text, label = '内容') {
   }
 }
 
+const ERROR_MESSAGES = {
+  project_already_exists: '该项目已存在，请直接在片库打开或在高级参数中更换项目短名',
+  missing_required_fields: '缺少必填字段，请检查项目参数',
+  invalid_options: '参数格式无效',
+  invalid_matrix: '画幅或分发渠道参数无效',
+  no_mounted_root: '未找到已挂载的项目根目录，请检查外置盘连接',
+  legacy_project_read_only: '历史旧片为只读档案，不允许直接修改',
+  session_not_bound: '该项目尚未绑定专属 Orca 会话',
+  project_not_found: '未找到对应项目',
+};
+
+function formatApiError(data, status) {
+  if (typeof data?.message === 'string' && data.message.trim()) {
+    return data.message.trim();
+  }
+  if (typeof data?.error === 'string' && data.error.trim()) {
+    const code = data.error.trim();
+    return ERROR_MESSAGES[code] || code;
+  }
+  if (data?.error && typeof data.error === 'object') {
+    const code = data.error.code ? String(data.error.code) : '';
+    const detail = data.error.data?.nextSteps?.[0] || data.error.message || '';
+    const joined = [code, detail].filter(Boolean).join(': ');
+    return joined || JSON.stringify(data.error);
+  }
+  return `请求失败 (${status})`;
+}
+
 async function requestJson(url, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
@@ -79,7 +107,7 @@ async function requestJson(url, options = {}) {
     data = { ok: false, error: `HTTP ${resp.status}` };
   }
   if (!resp.ok || data?.ok === false) {
-    const err = new Error(data?.error || data?.message || `请求失败 (${resp.status})`);
+    const err = new Error(formatApiError(data, resp.status));
     err.status = resp.status;
     err.payload = data;
     throw err;

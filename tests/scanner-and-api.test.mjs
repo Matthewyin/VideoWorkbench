@@ -659,3 +659,138 @@ test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补�
   assert.equal((await supplement("scenic-history-video", "../outside")).status, 400);
   assert.deepEqual([snapshotDirTree(video), snapshotDirTree(tools)], before);
 });
+
+test("立项失败不留空壳、空壳目录可重入、非空目录仍返回409、direct模式匹配主工作区与对象错误字符串化", async (t) => {
+  const tmp = fixtureDir("wb-launch-regression-");
+  const travelRoot = path.join(tmp, "external-drive", "travel");
+  const videoRoot = path.join(tmp, "external-drive", "video");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(travelRoot, { recursive: true });
+  fs.mkdirSync(videoRoot, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const failFlag = path.join(binDir, "fail-launch");
+  const logFile = path.join(binDir, "orca-calls.jsonl");
+  const stubPath = path.join(binDir, "orca-reg.cjs");
+  const stubScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args }) + "\\n");
+
+if (args[0] === "worktree" && args[1] === "ps") {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [
+    { worktreeId: "wt-travel-child::workspace:sub", path: "/fake-coding/travel-sub/travel", agents: [] },
+    { worktreeId: "wt-travel-main", path: "/fake-coding/travel", agents: [] },
+    { worktreeId: "wt-video-main", path: "/fake-coding/video", agents: [] }
+  ] } }));
+} else if (args[0] === "agent" && args[1] === "launch") {
+  if (fs.existsSync(${JSON.stringify(failFlag)})) {
+    console.log(JSON.stringify({
+      ok: false,
+      error: {
+        code: "selector_not_found",
+        message: "No matching worktree",
+        data: { nextSteps: ["Check registered worktrees via orca worktree ps"] }
+      }
+    }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    result: { orcaSessionId: "orca_session_id:99991111-2222-3333-4444-555566667777", chatId: "99991111-2222-3333-4444-555566667777", itemId: 501 }
+  }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`;
+  fs.writeFileSync(stubPath, stubScript, { mode: 0o755 });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevOrca = process.env.WORKBENCH_ORCA_BIN;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([
+    { path: travelRoot, kind: "travel", external: true },
+    { path: videoRoot, kind: "video", external: true },
+  ]);
+  process.env.WORKBENCH_ORCA_BIN = stubPath;
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevOrca === undefined) delete process.env.WORKBENCH_ORCA_BIN;
+    else process.env.WORKBENCH_ORCA_BIN = prevOrca;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. orca 启动失败（502）时不残留空目录，error 为可读字符串，且 modelId=default 不传 --model
+  fs.writeFileSync(failFlag, "1");
+  const failRes = await httpRequest(`${baseUrl}/api/projects/launch`, {
+    method: "POST",
+    headers,
+    json: {
+      skill: "scenic-history-video",
+      brief: "大钟寺",
+      slug: "da-zhong-si",
+      mode: "direct",
+      hostId: "antigravity",
+      modelId: "default",
+    },
+  });
+  assert.equal(failRes.status, 502);
+  assert.equal(typeof failRes.json.error, "string");
+  assert.match(failRes.json.error, /selector_not_found: Check registered worktrees via orca worktree ps/);
+  assert.equal(fs.existsSync(path.join(travelRoot, "da-zhong-si")), false);
+
+  const failedCalls = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+  const failedLaunch = failedCalls.find((a) => a[0] === "agent" && a[1] === "launch");
+  assert.ok(failedLaunch);
+  assert.equal(failedLaunch[failedLaunch.indexOf("--worktree") + 1], "wt-travel-main");
+  assert.equal(failedLaunch.includes("--model"), false);
+  const launchPrompt = failedLaunch[failedLaunch.indexOf("--prompt") + 1];
+  assert.ok(launchPrompt.includes(path.join(fs.realpathSync(travelRoot), "da-zhong-si")));
+
+  // 2. 历史失败遗留的空壳目录（仅含 .DS_Store）可重入立项通过
+  fs.unlinkSync(failFlag);
+  const orphanDir = path.join(travelRoot, "da-zhong-si");
+  fs.mkdirSync(orphanDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanDir, ".DS_Store"), "");
+  const reuseRes = await httpRequest(`${baseUrl}/api/projects/launch`, {
+    method: "POST",
+    headers,
+    json: {
+      skill: "scenic-history-video",
+      brief: "大钟寺",
+      slug: "da-zhong-si",
+      mode: "direct",
+      hostId: "antigravity",
+      modelId: "default",
+    },
+  });
+  assert.equal(reuseRes.status, 200, JSON.stringify(reuseRes.json));
+  assert.equal(fs.existsSync(path.join(orphanDir, ".workbench", "state.json")), true);
+
+  // 3. 含真实文件的已存在目录仍严格返回 409 与中文 message
+  const realDir = path.join(travelRoot, "real-proj");
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.writeFileSync(path.join(realDir, "notes.md"), "real content");
+  const dupRes = await httpRequest(`${baseUrl}/api/projects/launch`, {
+    method: "POST",
+    headers,
+    json: {
+      skill: "scenic-history-video",
+      brief: "真实项目",
+      slug: "real-proj",
+      mode: "pm",
+      hostId: "antigravity",
+    },
+  });
+  assert.equal(dupRes.status, 409);
+  assert.equal(dupRes.json.error, "project_already_exists");
+  assert.match(dupRes.json.message, /已存在/);
+});

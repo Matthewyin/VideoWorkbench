@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -25,6 +26,53 @@ export function triggerPrefixForAgent(agentId = "") {
   const id = String(agentId || "").toLowerCase();
   if (id === "codex") return "$";
   return "/";
+}
+
+export function formatOrcaError(errObj, fallback = "orca_cli_failed") {
+  if (typeof errObj === "string") {
+    return errObj.trim() || fallback;
+  }
+  if (errObj && typeof errObj === "object") {
+    const code = errObj.code ? String(errObj.code) : "";
+    const detail = errObj.data?.nextSteps?.[0] || errObj.message || "";
+    const formatted = [code, detail].filter(Boolean).join(": ");
+    return formatted || fallback;
+  }
+  return fallback;
+}
+
+function isSameOrParentPath(parentPath, targetPath) {
+  if (!parentPath || !targetPath) return false;
+  const p = path.resolve(parentPath);
+  const t = path.resolve(targetPath);
+  const rel = path.relative(p, t);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveDirectWorktreeSelector(worktrees, worktreePath, targetKind) {
+  const list = Array.isArray(worktrees) ? worktrees : [];
+  if (list.length === 0) {
+    return `path:${worktreePath}`;
+  }
+  const normTarget = worktreePath ? path.resolve(worktreePath) : "";
+  if (normTarget) {
+    // 1. 优先精确匹配已注册工作区，其次匹配其父目录
+    const exact = list.find((wt) => wt.path && path.resolve(wt.path) === normTarget);
+    if (exact) return exact.worktreeId || `path:${exact.path}`;
+    const parent = list.find((wt) => wt.path && isSameOrParentPath(wt.path, normTarget));
+    if (parent) return parent.worktreeId || `path:${parent.path}`;
+  }
+  // 2. 外置盘目录未直接注册时，按目录名匹配本机同名已注册工作区（优先主工作区）
+  const kind = targetKind || (worktreePath ? path.basename(worktreePath) : "");
+  if (kind) {
+    const matched = list.filter((wt) => wt.path && path.basename(path.resolve(wt.path)) === kind);
+    const main = matched.find(
+      (wt) => !String(wt.worktreeId || "").includes("::workspace:") && !String(wt.path || "").includes("::workspace:"),
+    );
+    const picked = main || matched[0];
+    if (picked) return picked.worktreeId || `path:${picked.path}`;
+  }
+  return `path:${worktreePath}`;
 }
 
 function normalizeEfforts(efforts) {
@@ -129,7 +177,7 @@ export function createOrcaBridge({
         fetchedAt: new Date().toISOString(),
         pmWorkspace,
         hosts,
-        error: installedRes?.ok === false ? installedRes.error : undefined,
+        error: installedRes?.ok === false ? formatOrcaError(installedRes.error, "orca_agents_failed") : undefined,
       };
       if (result.ok && hosts.length > 0) {
         cachedAgents = result;
@@ -163,7 +211,7 @@ export function createOrcaBridge({
     async readMessages(chatOrSessionId, limit = 20) {
       if (!chatOrSessionId) return { ok: true, messages: [] };
       const res = await runOrca(["agent", "read", chatOrSessionId, "--limit", String(limit), "--json"], 10000);
-      if (res?.ok === false) return { ok: false, messages: [], error: res.error };
+      if (res?.ok === false) return { ok: false, messages: [], error: formatOrcaError(res.error, "orca_read_failed") };
       const rawEntries =
         res?.result?.messages ||
         res?.result?.entries ||
@@ -183,8 +231,18 @@ export function createOrcaBridge({
       return { ok: true, state: res?.result?.state || res?.state || null, messages };
     },
 
-    async launchSession({ mode = "pm", worktreePath, hostId, modelId, effort, prompt }) {
-      const targetWorktree = mode === "pm" ? pmWorkspace : `path:${worktreePath}`;
+    async launchSession({ mode = "pm", worktreePath, targetKind, hostId, modelId, effort, prompt }) {
+      let targetWorktree = pmWorkspace;
+      if (mode === "direct") {
+        let worktrees = [];
+        try {
+          const statusRes = await this.getWorktreeStatuses();
+          if (Array.isArray(statusRes?.worktrees)) worktrees = statusRes.worktrees;
+        } catch {
+          worktrees = [];
+        }
+        targetWorktree = resolveDirectWorktreeSelector(worktrees, worktreePath, targetKind);
+      }
       const args = [
         "agent",
         "launch",
@@ -198,14 +256,14 @@ export function createOrcaBridge({
         prompt,
         "--json",
       ];
-      if (modelId) {
+      if (modelId && modelId !== "default") {
         args.push("--model", modelId);
         if (effort) args.push("--effort", effort);
       }
 
       const res = await runOrca(args, 25000);
       if (res?.ok === false) {
-        return { ok: false, error: res.error || "orca_launch_failed", raw: res };
+        return { ok: false, error: formatOrcaError(res.error, "orca_launch_failed"), raw: res };
       }
       const handles = extractSessionHandle(res);
       return { ok: true, mode, targetWorktree, ...handles, raw: res };
@@ -215,7 +273,7 @@ export function createOrcaBridge({
       if (!sessionId) return { ok: false, error: "session_not_bound" };
       const res = await runOrca(["agent", "send", sessionId, text, "--json"], 20000);
       if (res?.ok === false) {
-        return { ok: false, error: res.error || "orca_send_failed", raw: res };
+        return { ok: false, error: formatOrcaError(res.error, "orca_send_failed"), raw: res };
       }
       const r = res?.result || res;
       const receiptId =

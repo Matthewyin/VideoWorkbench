@@ -153,6 +153,23 @@ function isPathForbidden(relPath) {
   return FORBIDDEN_MEDIA_RE.test(normalized);
 }
 
+function isEmptyOrphanDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    const entries = fs.readdirSync(dirPath).filter((name) => name !== ".DS_Store");
+    return entries.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function logServerError(req, pathname, status, slug, errObj) {
+  const level = status >= 500 ? "ERROR" : "WARN";
+  const errStr = typeof errObj === "string" ? errObj : JSON.stringify(errObj ?? "unknown_error");
+  console.error(`[video-workbench] ${new Date().toISOString()} ${level} ${req.method} ${pathname} status=${status} slug=${slug || "-"} error=${errStr}`);
+}
+
 function streamFileWithRange(req, res, filePath, extraHeaders = {}) {
   let stat;
   try {
@@ -408,9 +425,10 @@ export function createWorkbenchServer({
   }
 
   const server = http.createServer(async (req, res) => {
+    let pathname = "/";
     try {
       const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
-      const pathname = decodeURIComponent(reqUrl.pathname);
+      pathname = decodeURIComponent(reqUrl.pathname);
 
       // 安全边界：Host 与 Origin 校验（仅对只读 GET /sandbox/* 放行沙盒 iframe 携带的 Origin: null，/api/* 等路由继续拒绝）
       const allowSandboxNullOrigin = req.method === "GET" && pathname.startsWith("/sandbox/") && req.headers.origin === "null";
@@ -500,15 +518,18 @@ export function createWorkbenchServer({
         const body = await readJsonBody(req);
         const { skill, brief, mode = "pm", hostId, modelId, effort, options: requested = {} } = body;
         if (!requested || typeof requested !== "object" || Array.isArray(requested)) {
+          logServerError(req, pathname, 400, body?.slug, "invalid_options");
           return sendJson(res, 400, { ok: false, error: "invalid_options" });
         }
         const defaults = matrixDefaults(skill);
         const options = requested.supplementForLegacySlug ? requested : { ...defaults, ...requested };
         if (("aspect" in options && !["9x16", "16x9", "dual"].includes(options.aspect)) ||
             Object.keys(defaults).some((k) => k !== "aspect" && k in options && typeof options[k] !== "boolean")) {
+          logServerError(req, pathname, 400, body?.slug, "invalid_matrix");
           return sendJson(res, 400, { ok: false, error: "invalid_matrix" });
         }
         if (!skill || !brief || !hostId) {
+          logServerError(req, pathname, 400, body?.slug, "missing_required_fields");
           return sendJson(res, 400, { ok: false, error: "missing_required_fields" });
         }
         const scanned = refreshScan({ force: false });
@@ -522,23 +543,32 @@ export function createWorkbenchServer({
 
         let projectPath;
         let collectionDir;
+        let targetKind;
         if (supplementSlug && supplementKind === "minitool") {
           const mtRoot = scanned.roots.find((r) => r.kind === "minitool" && r.mounted);
           const hall = Object.keys(COLLECTIONS).find((name) => COLLECTIONS[name][1] === skill);
           if (!hall || typeof supplementSlug !== "string" || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(supplementSlug)) {
+            logServerError(req, pathname, 400, slug, "invalid_minitool_target");
             return sendJson(res, 400, { ok: false, error: "invalid_minitool_target" });
           }
-          if (!mtRoot) return sendJson(res, 400, { ok: false, error: "no_minitool_root" });
+          if (!mtRoot) {
+            logServerError(req, pathname, 400, slug, "no_minitool_root");
+            return sendJson(res, 400, { ok: false, error: "no_minitool_root" });
+          }
           collectionDir = path.join(mtRoot.realPath, hall);
           projectPath = path.join(collectionDir, "exhibits", supplementSlug);
           if (!fs.existsSync(path.join(collectionDir, "collection.json")) ||
               [collectionDir, path.dirname(projectPath), projectPath].some((dir) => fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())) {
+            logServerError(req, pathname, 400, slug, "invalid_collection");
             return sendJson(res, 400, { ok: false, error: "invalid_collection" });
           }
         } else {
-          const targetKind = skill === "scenic-history-video" ? "travel" : "video";
+          targetKind = skill === "scenic-history-video" ? "travel" : "video";
           const root = scanned.roots.find((r) => r.kind === targetKind && r.mounted) || scanned.roots.find((r) => r.mounted);
-          if (!root) return sendJson(res, 400, { ok: false, error: "no_mounted_root" });
+          if (!root) {
+            logServerError(req, pathname, 400, slug, "no_mounted_root");
+            return sendJson(res, 400, { ok: false, error: "no_mounted_root" });
+          }
           const projSub = path.join(root.realPath, "projects");
           projectPath = fs.existsSync(projSub) ? path.join(projSub, slug) : path.join(root.realPath, slug);
         }
@@ -547,29 +577,41 @@ export function createWorkbenchServer({
         if (supplementSlug) {
           const legacyProj = scanned.detailsBySlug.get(supplementSlug);
           if (legacyProj && path.resolve(projectPath) === path.resolve(legacyProj.paths.main)) {
+            logServerError(req, pathname, 400, slug, "legacy_project_read_only");
             return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
           }
         }
 
-        if (!supplementSlug && (scanned.detailsBySlug.has(slug) || fs.existsSync(projectPath))) {
-          return sendJson(res, 409, { ok: false, error: "project_already_exists" });
+        const hasNonEmptyDir = fs.existsSync(projectPath) && !isEmptyOrphanDir(projectPath);
+        if (!supplementSlug && (scanned.detailsBySlug.has(slug) || hasNonEmptyDir)) {
+          logServerError(req, pathname, 409, slug, "project_already_exists");
+          return sendJson(res, 409, {
+            ok: false,
+            error: "project_already_exists",
+            message: `项目 "${slug}" 已存在，请直接在片库打开或在高级参数中更换项目短名`,
+          });
         }
         // 展品只能通过注册工具写入，单补工作状态与待审源文件留在工作台。
         const stateDir = collectionDir ? path.resolve(dataDir, "supplements", path.basename(collectionDir), supplementSlug) : projectPath;
-        fs.mkdirSync(stateDir, { recursive: true });
         const prompt = buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot, hostId, options });
 
+        // 先启动 Orca 会话，确认成功后再落盘创建目录，避免启动失败残留空壳目录
         const launchRes = await orcaBridge.launchSession({
           mode,
           worktreePath: collectionDir || path.dirname(projectPath),
+          targetKind,
           hostId,
           modelId,
           effort,
           prompt,
         });
         if (!launchRes.ok) {
-          return sendJson(res, 502, { ok: false, error: launchRes.error || "orca_launch_failed" });
+          const errMsg = launchRes.error || "orca_launch_failed";
+          logServerError(req, pathname, 502, slug, errMsg);
+          return sendJson(res, 502, { ok: false, error: errMsg });
         }
+
+        fs.mkdirSync(stateDir, { recursive: true });
 
         // 初始化旁路 .workbench/state.json（不污染旧片主目录）
         const initialized = await gateSigner.initState({
@@ -584,7 +626,10 @@ export function createWorkbenchServer({
           itemId: launchRes.itemId,
         });
 
-        if (!initialized.ok) return sendJson(res, 500, { ok: false, error: "state_init_failed", sessionId: launchRes.sessionId });
+        if (!initialized.ok) {
+          logServerError(req, pathname, 500, slug, "state_init_failed");
+          return sendJson(res, 500, { ok: false, error: "state_init_failed", sessionId: launchRes.sessionId });
+        }
         db.upsertSession({
           slug,
           mode,
@@ -616,14 +661,19 @@ export function createWorkbenchServer({
         const body = await readJsonBody(req);
         const { scope, action, note, decisionText, selectedOption, selectedModel, inputsJson, signature } = body;
         if (!scope || !action) {
+          logServerError(req, pathname, 400, slug, "missing_scope_or_action");
           return sendJson(res, 400, { ok: false, error: "missing_scope_or_action" });
         }
         const scanned = refreshScan({ force: false });
         const proj = scanned.detailsBySlug.get(slug);
-        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
 
         // 旧片主目录严禁写入
         if (proj.readOnlyLegacy) {
+          logServerError(req, pathname, 400, slug, "legacy_project_read_only");
           return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
         }
 
@@ -636,7 +686,9 @@ export function createWorkbenchServer({
           if (sessionId) {
             const sendRes = await orcaBridge.sendMessage(sessionId, phrase);
             if (!sendRes.ok) {
-              return sendJson(res, 502, { ok: false, error: sendRes.error || "orca_send_failed" });
+              const errMsg = sendRes.error || "orca_send_failed";
+              logServerError(req, pathname, 502, slug, errMsg);
+              return sendJson(res, 502, { ok: false, error: errMsg });
             }
             refId = sendRes.receiptId || gateSigner.generateLocalReceiptRef("wb-orca");
           } else {
@@ -655,6 +707,7 @@ export function createWorkbenchServer({
             note,
           });
           if (!signRes.ok) {
+            logServerError(req, pathname, 400, slug, signRes.error || "sign_failed");
             return sendJson(res, 400, { ok: false, error: signRes.error || "sign_failed", detail: signRes });
           }
 
@@ -669,6 +722,7 @@ export function createWorkbenchServer({
 
         if (action === "reject") {
           if (!note || !String(note).trim()) {
+            logServerError(req, pathname, 400, slug, "reject_note_required");
             return sendJson(res, 400, { ok: false, error: "reject_note_required" });
           }
           const reworkText = `【打回返修 · ${scope}】${String(note).trim()}`;
@@ -706,6 +760,7 @@ export function createWorkbenchServer({
           return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });
         }
 
+        logServerError(req, pathname, 400, slug, "unsupported_action");
         return sendJson(res, 400, { ok: false, error: "unsupported_action" });
       }
 
@@ -715,15 +770,26 @@ export function createWorkbenchServer({
         const slug = sendMatch[1];
         const body = await readJsonBody(req);
         const text = String(body.text || "").trim();
-        if (!text) return sendJson(res, 400, { ok: false, error: "empty_message" });
+        if (!text) {
+          logServerError(req, pathname, 400, slug, "empty_message");
+          return sendJson(res, 400, { ok: false, error: "empty_message" });
+        }
         const scanned = refreshScan({ force: false });
         const proj = scanned.detailsBySlug.get(slug);
-        if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
         if (!proj.orca?.sessionId) {
+          logServerError(req, pathname, 409, slug, "session_not_bound");
           return sendJson(res, 409, { ok: false, error: "session_not_bound" });
         }
         const sendRes = await orcaBridge.sendMessage(proj.orca.sessionId, text);
-        return sendJson(res, sendRes.ok ? 200 : 502, sendRes);
+        if (!sendRes.ok) {
+          logServerError(req, pathname, 502, slug, sendRes.error || "orca_send_failed");
+          return sendJson(res, 502, sendRes);
+        }
+        return sendJson(res, 200, sendRes);
       }
 
       // 8a. POST /api/projects/:slug/remote/probe
@@ -912,6 +978,7 @@ export function createWorkbenchServer({
       if (err.message === "payload_too_large") {
         return sendJson(res, 413, { ok: false, error: "payload_too_large" });
       }
+      logServerError(req, pathname, 500, "-", err.message || String(err));
       return sendJson(res, 500, { ok: false, error: "internal_error", detail: err.message });
     }
   });

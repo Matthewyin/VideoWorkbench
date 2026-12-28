@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -1605,4 +1606,118 @@ fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process
 
   // 6. 旧片目录仍保持 100% 零改动
   assert.deepEqual(snapshotDirTree(legacyDir), legacyBefore);
+});
+
+test("普通确认门禁自定义备注透传至 Orca 会话且保留规范签名短语", async (t) => {
+  const tmp = fixtureDir("wb-custom-confirm-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const travelRoot = path.join(tmp, "travel");
+  const projDir = path.join(travelRoot, "projects", "demo-confirm");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+  const sigScript = "c".repeat(64);
+  const sigC01 = "d".repeat(64);
+  const sessionId = "orca_session_id:33333333-4444-5555-6666-777777777777";
+
+  writeJson(path.join(projDir, "scenic.json"), { slug: "demo-confirm" });
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-confirm",
+    title: "测试确认门禁",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "33333333-4444-5555-6666-777777777777" },
+    pendingGate: {
+      gateId: "gate-demo-script",
+      kind: "general_confirm",
+      scope: "script",
+      signature: sigScript,
+    },
+  });
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const { port } = await app.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(() => app.close());
+
+  const csrf = (await httpRequest(`${baseUrl}/api/bootstrap`)).json.csrfToken;
+  await httpRequest(`${baseUrl}/api/roots`, {
+    method: "POST",
+    headers: { "x-workbench-csrf": csrf },
+    json: { id: "demo-travel", kind: "scenic", path: travelRoot, label: "测试目录" },
+  });
+
+  const readSendMessages = () => {
+    if (!fs.existsSync(logFile)) return [];
+    return fs.readFileSync(logFile, "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line).args)
+      .filter((args) => args[0] === "agent" && args[1] === "send")
+      .map((args) => args[3]);
+  };
+
+  // 1. general_confirm 携带非空 note：会话收到【自定义确认 · script】原文，磁盘凭证首行保持规范同意短语，DECISIONS.md 包含 note
+  const customNote = "根据我修改后的口播继续下一步";
+  const resCustom = await httpRequest(`${baseUrl}/api/projects/demo-confirm/gates/decide`, {
+    method: "POST",
+    headers: { "x-workbench-csrf": csrf },
+    json: { scope: "script", action: "approve", signature: sigScript, note: customNote },
+  });
+  assert.equal(resCustom.status, 200, JSON.stringify(resCustom.json));
+
+  const mdScript = fs.readFileSync(path.join(projDir, "reviews", "script-user.md"), "utf8");
+  assert.match(mdScript, /^同意按此版继续\r?\n/);
+
+  const verifyScript = JSON.parse(execFileSync(
+    process.env.WORKBENCH_PYTHON_BIN || "python3",
+    [path.resolve("scripts/wb_sign.py"), "verify", "--project", projDir, "--scope", "script", "--role", "user", "--signature", sigScript],
+    { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1" } },
+  ));
+  assert.equal(verifyScript.ok, true);
+
+  const decisions = fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8");
+  assert.ok(decisions.includes(customNote), "DECISIONS.md should record custom note");
+
+  const sentAfterCustom = readSendMessages();
+  assert.equal(sentAfterCustom.length, 1);
+  assert.equal(sentAfterCustom[0], `【自定义确认 · script】${customNote}`);
+
+  const eventsLines = fs.readFileSync(path.join(projDir, ".workbench", "events.jsonl"), "utf8").trim().split("\n");
+  const lastEvent = JSON.parse(eventsLines[eventsLines.length - 1]);
+  assert.equal(lastEvent.kind, "gate_approved");
+  assert.equal(lastEvent.payload.note, customNote);
+  assert.equal(lastEvent.payload.sessionMessage, `【自定义确认 · script】${customNote}`);
+
+  // 2. engine_approval 空备注：会话仍收到规范同意短语
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-confirm",
+    title: "测试确认门禁",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "33333333-4444-5555-6666-777777777777" },
+    pendingGate: {
+      gateId: "gate-demo-C01",
+      kind: "engine_approval",
+      scope: "C01",
+      signature: sigC01,
+      canonicalApproveText: "同意按此预览继续",
+    },
+  });
+
+  const resEmpty = await httpRequest(`${baseUrl}/api/projects/demo-confirm/gates/decide`, {
+    method: "POST",
+    headers: { "x-workbench-csrf": csrf },
+    json: { scope: "C01", action: "approve", signature: sigC01, note: "" },
+  });
+  assert.equal(resEmpty.status, 200, JSON.stringify(resEmpty.json));
+
+  const mdC01 = fs.readFileSync(path.join(projDir, "reviews", "C01-user.md"), "utf8");
+  assert.match(mdC01, /^同意按此预览继续\r?\n/);
+
+  const sentAfterEmpty = readSendMessages();
+  assert.equal(sentAfterEmpty.length, 2);
+  assert.equal(sentAfterEmpty[1], "同意按此预览继续");
 });

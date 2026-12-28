@@ -907,9 +907,11 @@ export function createWorkbenchServer({
 
         if (action === "approve") {
           const phrase = decisionText || gateSigner.canonicalApproveTextForScope(scope);
+          const cleanNote = String(note || "").trim();
+          const sessionMsg = cleanNote ? `【自定义确认 · ${scope}】${cleanNote}` : phrase;
           let refId = null;
           if (sessionId) {
-            const sendRes = await orcaBridge.sendMessage(sessionId, phrase);
+            const sendRes = await orcaBridge.sendMessage(sessionId, sessionMsg);
             if (!sendRes.ok) {
               const errMsg = sendRes.error || "orca_send_failed";
               logServerError(req, pathname, 502, slug, errMsg);
@@ -929,7 +931,7 @@ export function createWorkbenchServer({
             decisionText: phrase,
             inputsJson,
             signature,
-            note,
+            note: cleanNote,
           });
           if (!signRes.ok) {
             logServerError(req, pathname, 400, slug, signRes.error || "sign_failed");
@@ -938,7 +940,12 @@ export function createWorkbenchServer({
 
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
             await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
-            await gateSigner.recordEvent(projectDir, "gate_approved", { scope, ref: refId, decisionText: phrase });
+            await gateSigner.recordEvent(projectDir, "gate_approved", {
+              scope,
+              ref: refId,
+              decisionText: phrase,
+              ...(cleanNote ? { note: cleanNote, sessionMessage: sessionMsg } : {}),
+            });
           }
 
           scheduleRefreshBroadcast("gate_approved");

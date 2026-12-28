@@ -102,7 +102,14 @@ function gateNotePlaceholder(kind, isCustom) {
       ? '请在此填写自定义创作路线或讲法要求（必填）'
       : '补充说明（选填）；若选「自定义指定」或「打回返修」则必填';
   }
-  return '如需打回返修，在此填写镜号或修改要求（打回必填）';
+  return '可填写补充要求或亲改说明后确认推进；打回返修时必填修改意见';
+}
+
+function isPlainConfirmGateKind(kind) {
+  return kind !== 'provider_selection'
+    && kind !== 'route_selection'
+    && kind !== 'browser_handoff'
+    && kind !== 'external_qr';
 }
 
 function gateApproveLabel(kind, isCustom) {
@@ -318,6 +325,8 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   } else if (gate.kind === 'browser_handoff') {
     customControls = `<p class="wb-subtext" style="margin:8px 0;">任务空间：${escapeHtml(gate.taskSpaceName || 'ego-browser')}。请在桌面浏览器完成扫码或人机验证后点击接力恢复。</p>`;
     approveBtnLabel = '已完成登录验证，继续回读';
+  } else if (String(draft?.note || '').trim()) {
+    approveBtnLabel = '按输入要求确认推进';
   }
 
   const notePlaceholder = gateNotePlaceholder(gate.kind, isCustom);
@@ -775,6 +784,10 @@ export function renderCockpit(container, project, uiState, callbacks) {
   }
   if (activeGate && noteInput) {
     noteInput.addEventListener('input', () => {
+      if (approveBtn && isPlainConfirmGateKind(activeGate.kind)) {
+        const canonicalLabel = activeGate.canonicalApproveText || canonicalApproveFallback(activeGate.scope);
+        approveBtn.textContent = noteInput.value.trim() ? '按输入要求确认推进' : canonicalLabel;
+      }
       saveGateDraft();
       if (noteInput.value.trim()) clearGateFb(true);
     });

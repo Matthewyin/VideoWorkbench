@@ -28,6 +28,46 @@ export function triggerPrefixForAgent(agentId = "") {
   return "/";
 }
 
+const PERMANENT_ERROR_RE = /\b401\b|unauthorized|invalid[_ ]api[_ ]key|auth login|signed out|insufficient_quota|billing|context_length_exceeded/i;
+const TRANSIENT_BUSY_RE = /service is busy|服务繁忙|overloaded|rate[ _-]?limit|\b429\b|\b502\b|\b503\b|\b504\b|temporarily unavailable|try again|wait a little|timed? ?out|network error|connection reset|econnreset/i;
+const RETRY_PROMPT_RE = /^(继续|continue)[。.!！]?$/i;
+
+/**
+ * 判定上游报错是否属于可自动退避重试的临时繁忙/限流/网络波动。
+ * 鉴权、账单或上下文超限错误强制返回 false，立即交由用户处理。
+ */
+export function isTransientBusyError(text = "") {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (PERMANENT_ERROR_RE.test(s)) return false;
+  return TRANSIENT_BUSY_RE.test(s);
+}
+
+function normalizeReadEntries(rawEntries) {
+  if (!Array.isArray(rawEntries)) return [];
+  return rawEntries
+    .filter((m) => m && typeof m === "object")
+    .map((m, idx) => {
+      const kind = m.kind || (m.role === "error" ? "error" : "message");
+      const role = kind === "error" ? "error" : (m.role || m.sender || (kind === "tool" ? "tool" : "assistant"));
+      const text = typeof m.text === "string"
+        ? m.text
+        : typeof m.content === "string"
+          ? m.content
+          : m.content != null
+            ? JSON.stringify(m.content)
+            : "";
+      return {
+        id: m.id || m.requestId || `msg-${idx}`,
+        kind,
+        role,
+        text,
+        timestamp: m.timestamp || m.createdAt || null,
+        state: m.state || null,
+      };
+    });
+}
+
 export function formatOrcaError(errObj, fallback = "orca_cli_failed") {
   if (typeof errObj === "string") {
     return errObj.trim() || fallback;
@@ -219,16 +259,117 @@ export function createOrcaBridge({
         res?.messages ||
         res?.entries ||
         [];
-      const messages = Array.isArray(rawEntries)
-        ? rawEntries.map((m, idx) => ({
-            id: m.id || m.requestId || `msg-${idx}`,
-            role: m.role || m.sender || "assistant",
-            text: typeof m.text === "string" ? m.text : typeof m.content === "string" ? m.content : JSON.stringify(m.content || ""),
-            timestamp: m.timestamp || m.createdAt || null,
-            state: m.state || null,
-          }))
-        : [];
-      return { ok: true, state: res?.result?.state || res?.state || null, messages };
+      const messages = normalizeReadEntries(rawEntries);
+      return {
+        ok: true,
+        agent: res?.result?.agent || null,
+        state: res?.result?.state || res?.state || null,
+        messages,
+      };
+    },
+
+    async inspectSessionHealth(chatOrSessionId) {
+      if (!chatOrSessionId) {
+        return {
+          ok: true,
+          hasError: false,
+          state: "unbound",
+          agent: null,
+          errorText: "",
+          isTransient: false,
+          trailingRetryFailures: 0,
+          entriesCount: 0,
+        };
+      }
+      const res = await runOrca(["agent", "read", chatOrSessionId, "--limit", "15", "--json"], 10000);
+      if (res?.ok === false) {
+        return {
+          ok: false,
+          hasError: false,
+          state: "unknown",
+          agent: null,
+          errorText: "",
+          isTransient: false,
+          trailingRetryFailures: 0,
+          entriesCount: 0,
+          error: formatOrcaError(res.error, "orca_read_failed"),
+        };
+      }
+      const sessionState = String(res?.result?.state || res?.state || "unknown").toLowerCase();
+      const agentId = res?.result?.agent || null;
+      const rawEntries =
+        res?.result?.entries ||
+        res?.result?.messages ||
+        res?.result?.turns ||
+        res?.entries ||
+        res?.messages ||
+        [];
+      const entries = normalizeReadEntries(rawEntries);
+      const validEntries = entries.filter((e) => {
+        if (e.kind === "error" || e.role === "error") return true;
+        if (e.kind === "tool" || e.role === "tool") return true;
+        if (e.role === "user" || e.role === "owner" || e.role === "assistant") return true;
+        return Boolean(e.text.trim());
+      });
+
+      if (sessionState === "working" || sessionState === "running") {
+        return {
+          ok: true,
+          hasError: false,
+          state: sessionState,
+          agent: agentId,
+          errorText: "",
+          isTransient: false,
+          trailingRetryFailures: 0,
+          entriesCount: validEntries.length,
+        };
+      }
+
+      const lastEntry = validEntries.length > 0 ? validEntries[validEntries.length - 1] : null;
+      const lastIsError = Boolean(lastEntry && (lastEntry.kind === "error" || lastEntry.role === "error"));
+      const stateIsError = sessionState === "error" || sessionState === "failed";
+      const hasError = lastIsError || stateIsError;
+
+      let errorText = "";
+      if (hasError) {
+        if (lastIsError && lastEntry.text.trim()) {
+          errorText = lastEntry.text.trim();
+        } else {
+          const prevErr = [...validEntries].reverse().find((e) => (e.kind === "error" || e.role === "error") && e.text.trim());
+          errorText = prevErr?.text.trim() || formatOrcaError(res?.result?.error || res?.error, "会话异常中断");
+        }
+      }
+
+      // 统计末尾连续「user("继续") 紧跟 error」零进展轮数，避免服务重启绕过两轮止损
+      let trailingRetryFailures = 0;
+      if (hasError) {
+        let i = validEntries.length - 1;
+        while (i >= 1) {
+          const cur = validEntries[i];
+          const prev = validEntries[i - 1];
+          if (
+            (cur.kind === "error" || cur.role === "error") &&
+            (prev.role === "user" || prev.role === "owner") &&
+            RETRY_PROMPT_RE.test(prev.text.trim())
+          ) {
+            trailingRetryFailures += 1;
+            i -= 2;
+            continue;
+          }
+          break;
+        }
+      }
+
+      return {
+        ok: true,
+        hasError,
+        state: sessionState,
+        agent: agentId,
+        errorText,
+        isTransient: hasError ? isTransientBusyError(errorText) : false,
+        trailingRetryFailures,
+        entriesCount: validEntries.length,
+      };
     },
 
     async launchSession({ mode = "pm", worktreePath, targetKind, hostId, modelId, effort, prompt }) {

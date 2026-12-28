@@ -86,6 +86,8 @@ const ERROR_MESSAGES = {
   doc_too_large: '文稿超过 5 MiB 阅读上限，请用本地应用打开',
   open_extension_forbidden: '该文件类型不支持直接调起本地应用',
   open_local_failed: '调起本机应用失败',
+  missing_host_id: '请先选择要接力的宿主',
+  invalid_recovery_settings: '自动重试设置参数无效',
 };
 
 function formatApiError(data, status) {
@@ -231,6 +233,30 @@ export async function apiSendMessage(slug, text) {
   return requestJson(`/api/projects/${encodeURIComponent(slug)}/message`, {
     method: 'POST',
     body: JSON.stringify({ text }),
+  });
+}
+
+// 7b. 手动一键唤醒原主控会话
+export async function apiRetrySession(slug, prompt = '继续') {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/retry`, {
+    method: 'POST',
+    body: JSON.stringify({ prompt }),
+  });
+}
+
+// 7c. 一键换宿主/模型原地接力续跑
+export async function apiSwitchSessionModel(slug, payload) {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/switch-model`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// 7d. 更新异常停机自动退避重试偏好
+export async function apiUpdateRecoverySettings(payload) {
+  return requestJson('/api/settings/recovery', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

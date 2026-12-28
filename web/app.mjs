@@ -89,6 +89,7 @@ const state = {
   aspect: '9x16',
   stageMediaOverride: null,
   messagesOpen: false,
+  msgSwitchOpen: false,
   messagesBySlug: {},
   launchMode: 'pm',
   launchHostId: '',
@@ -280,17 +281,24 @@ function openLanModal() {
 function renderTopbar() {
   const select = document.getElementById('filmSelect');
   if (select) {
-    const needsUser = state.projects.filter((p) => p.status === 'needs_user');
-    const running = state.projects.filter((p) => p.status === 'running');
-    const archived = state.projects.filter((p) => p.status !== 'needs_user' && p.status !== 'running');
+    const needsUser = state.projects.filter((p) => p.status === 'needs_user' || p.sessionAlertState === 'stalled_error');
+    const running = state.projects.filter((p) => p.status === 'running' && p.sessionAlertState !== 'stalled_error');
+    const archived = state.projects.filter((p) => p.status !== 'needs_user' && p.status !== 'running' && p.sessionAlertState !== 'stalled_error');
 
     const groupHtml = (label, list) => {
       if (list.length === 0) return '';
-      const opts = list.map((p) => `
+      const opts = list.map((p) => {
+        const alertTag = p.sessionAlertState === 'stalled_error'
+          ? ' (会话中断)'
+          : p.sessionAlertState === 'retrying'
+            ? ' (重试中)'
+            : '';
+        return `
         <option value="${escapeHtml(p.slug)}" ${p.slug === state.activeSlug ? 'selected' : ''}>
-          ${escapeHtml(p.title || p.slug)} · ${escapeHtml(skillLabel(p.skill))}${p.pendingGatesCount ? ` (${p.pendingGatesCount} 待拍板)` : ''}
+          ${escapeHtml(p.title || p.slug)} · ${escapeHtml(skillLabel(p.skill))}${alertTag}${p.pendingGatesCount ? ` (${p.pendingGatesCount} 待拍板)` : ''}
         </option>
-      `).join('');
+      `;
+      }).join('');
       return `<optgroup label="${escapeHtml(label)}">${opts}</optgroup>`;
     };
 
@@ -453,6 +461,9 @@ function renderActiveView() {
     },
     onMessagesToggle: (isOpen) => {
       state.messagesOpen = isOpen;
+    },
+    onMsgSwitchToggle: (isOpen) => {
+      state.msgSwitchOpen = isOpen;
     },
     onMessagesLoaded: (slug, msgs) => {
       state.messagesBySlug[slug] = msgs;

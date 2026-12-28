@@ -9,6 +9,7 @@ import test from "node:test";
 
 import { createWorkbenchServer } from "../server/index.mjs";
 import { buildLanEndpoints, getLocalHostnames } from "../server/lan-auth.mjs";
+import { createOrcaBridge, isTransientBusyError } from "../server/orca-bridge.mjs";
 
 function fixtureDir(prefix) {
   const root = process.env.WORKBENCH_TEST_LOCK_DIR || os.tmpdir();
@@ -2209,4 +2210,494 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
   const refreshedAfterDot = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve?refresh=1`);
   assert.equal(refreshedAfterDot.status, 200);
   assert.equal(refreshedAfterDot.json.project.pendingGates.length, 0, "刷新后归一化已签门禁不得再次挂起");
+});
+
+function createProgrammableOrcaStub(binDir, stateFile) {
+  const logFile = path.join(binDir, "orca-prog-calls.jsonl");
+  const stubPath = path.join(binDir, "orca-prog.cjs");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ ts: Date.now(), args }) + "\\n");
+
+let cfg = {};
+try {
+  cfg = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+} catch {
+  cfg = {};
+}
+
+if (args[0] === "agent" && args[1] === "installed") {
+  console.log(JSON.stringify({ ok: true, result: { agents: [
+    { id: "codex", name: "Codex", default: true },
+    { id: "antigravity", name: "Antigravity", default: false }
+  ] } }));
+} else if (args[0] === "agent" && args[1] === "models") {
+  const ag = args[args.indexOf("--agent") + 1];
+  const models = ag === "codex"
+    ? [{ id: "gpt-6.3-astra", label: "GPT-6.3-Astra", defaultEffort: "high", efforts: [{ value: "low" }, { value: "high" }] }]
+    : [{ id: "gemini-4-carbon", label: "Gemini Carbon", defaultEffort: "high", efforts: [{ value: "low" }, { value: "medium" }, { value: "high" }] }];
+  console.log(JSON.stringify({ ok: true, result: { agent: ag, models } }));
+} else if (args[0] === "worktree" && args[1] === "ps") {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+} else if (args[0] === "agent" && args[1] === "read") {
+  const sid = args[2];
+  const reads = cfg.reads || {};
+  const reply = reads[sid] || { ok: true, result: { orcaSessionId: sid, agent: "codex", state: "idle", entries: [] } };
+  console.log(JSON.stringify(reply));
+} else if (args[0] === "agent" && args[1] === "send") {
+  const sid = args[2];
+  const text = args[3];
+  const count = fs.readFileSync(${JSON.stringify(logFile)}, "utf8").trim().split("\\n").length;
+  if (cfg.appendOnSend && cfg.reads && cfg.reads[sid] && cfg.reads[sid].result) {
+    const entries = cfg.reads[sid].result.entries || [];
+    entries.push({ kind: "message", role: "user", text });
+    if (cfg.errorAfterSend) {
+      entries.push({ kind: "error", text: cfg.errorAfterSend });
+    }
+    cfg.reads[sid].result.entries = entries;
+    fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(cfg, null, 2));
+  }
+  console.log(JSON.stringify({ ok: true, result: { requestId: "req-prog-" + count } }));
+} else if (args[0] === "agent" && args[1] === "launch") {
+  if (cfg.failLaunch) {
+    console.log(JSON.stringify({ ok: false, error: "mock_launch_failed" }));
+    process.exit(1);
+  }
+  const newSid = cfg.nextLaunchSessionId || "orca_session_id:99999999-8888-7777-6666-555555555555";
+  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: newSid, chatId: newSid.replace("orca_session_id:", ""), itemId: 777 } }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: "unknown_cmd" }));
+  process.exit(1);
+}
+`;
+  fs.writeFileSync(stubPath, script, { mode: 0o755 });
+  return { stubPath, logFile };
+}
+
+async function waitFor(fn, { timeoutMs = 4000, intervalMs = 40 } = {}) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return null;
+}
+
+test("isTransientBusyError and inspectSessionHealth accurately classify stalled errors", async () => {
+  assert.equal(isTransientBusyError("Codex couldn't respond because the service is busy. Pick another model, or wait a little and send again."), true);
+  assert.equal(isTransientBusyError("上游服务繁忙，请稍后再试"), true);
+  assert.equal(isTransientBusyError("HTTP 429 rate limit exceeded"), true);
+  assert.equal(isTransientBusyError("503 temporarily unavailable"), true);
+  assert.equal(isTransientBusyError("network error: ECONNRESET"), true);
+  assert.equal(isTransientBusyError("401 Unauthorized: invalid_api_key"), false);
+  assert.equal(isTransientBusyError("insufficient_quota: billing required"), false);
+  assert.equal(isTransientBusyError("context_length_exceeded"), false);
+  assert.equal(isTransientBusyError("signed out, please run auth login"), false);
+
+  const tmp = fixtureDir("wb-health-");
+  const stateFile = path.join(tmp, "stub-state.json");
+  const { stubPath } = createProgrammableOrcaStub(tmp, stateFile);
+  const bridge = createOrcaBridge({ orcaBin: stubPath });
+  const sid = "orca_session_id:11111111-1111-1111-1111-111111111111";
+
+  try {
+    // working 状态不报停机
+    writeJson(stateFile, {
+      reads: {
+        [sid]: {
+          ok: true,
+          result: {
+            agent: "codex",
+            state: "working",
+            entries: [{ kind: "error", text: "service is busy" }],
+          },
+        },
+      },
+    });
+    const workingRes = await bridge.inspectSessionHealth(sid);
+    assert.equal(workingRes.hasError, false);
+
+    // error 之后已有 tool/assistant 进展不报停机
+    writeJson(stateFile, {
+      reads: {
+        [sid]: {
+          ok: true,
+          result: {
+            agent: "codex",
+            state: "done",
+            entries: [
+              { kind: "error", text: "service is busy" },
+              { kind: "message", role: "user", text: "继续" },
+              { kind: "tool", text: "" },
+            ],
+          },
+        },
+      },
+    });
+    const progressedRes = await bridge.inspectSessionHealth(sid);
+    assert.equal(progressedRes.hasError, false);
+
+    // readMessages 正确保留 kind 与 role: "error"
+    const msgRes = await bridge.readMessages(sid, 10);
+    assert.equal(msgRes.ok, true);
+    assert.equal(msgRes.messages[0].kind, "error");
+    assert.equal(msgRes.messages[0].role, "error");
+
+    // 末尾连续两轮 user("继续") -> error 准确统计 trailingRetryFailures = 2
+    writeJson(stateFile, {
+      reads: {
+        [sid]: {
+          ok: true,
+          result: {
+            agent: "codex",
+            state: "done",
+            entries: [
+              { kind: "message", role: "user", text: "同意按此版继续" },
+              { kind: "error", text: "Codex couldn't respond because the service is busy." },
+              { kind: "message", role: "user", text: "继续" },
+              { kind: "error", text: "Codex couldn't respond because the service is busy." },
+              { kind: "message", role: "user", text: "继续" },
+              { kind: "error", text: "Codex couldn't respond because the service is busy." },
+            ],
+          },
+        },
+      },
+    });
+    const stalledRes = await bridge.inspectSessionHealth(sid);
+    assert.equal(stalledRes.hasError, true);
+    assert.equal(stalledRes.isTransient, true);
+    assert.equal(stalledRes.trailingRetryFailures, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("session recovery auto-retry two-strike stop, non-transient zero-retry, manual retry, and model failover", async (t) => {
+  const tmp = fixtureDir("wb-recovery-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const busyMsg = "Codex couldn't respond because the service is busy. Pick another model, or wait a little and send again.";
+  const slugBusy = "demo-busy-recover";
+  const projBusyDir = path.join(travelRoot, "projects", slugBusy);
+  const oldBusySid = "orca_session_id:aaaa1111-bbbb-2222-cccc-333333333333";
+  const newFailoverSid = "orca_session_id:dddd4444-eeee-5555-ffff-666666666666";
+  writeJson(path.join(projBusyDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: slugBusy,
+    title: "繁忙自愈测试片",
+    skill: "scenic-history-video",
+    status: "running",
+    currentStageLabel: "Step 3 · 样张生成中",
+    tracks: { main: { status: "running", stage: "Step 3 · 样张生成中" } },
+    orca: { mode: "direct", sessionId: oldBusySid, chatId: oldBusySid.replace("orca_session_id:", ""), hostId: "codex" },
+    pendingGate: null,
+  });
+
+  // 正常运转中的对比项目，用于验证异常停机项目排在前面
+  const slugNormal = "demo-normal-run";
+  const projNormalDir = path.join(travelRoot, "projects", slugNormal);
+  const normalSid = "orca_session_id:12121212-3434-5656-7878-909090909090";
+  writeJson(path.join(projNormalDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: slugNormal,
+    title: "正常推进测试片",
+    skill: "scenic-history-video",
+    status: "running",
+    currentStageLabel: "Step 2 · 写稿中",
+    tracks: { main: { status: "running", stage: "Step 2 · 写稿中" } },
+    orca: { mode: "direct", sessionId: normalSid, chatId: normalSid.replace("orca_session_id:", ""), hostId: "antigravity" },
+    pendingGate: null,
+  });
+
+  const stateFile = path.join(binDir, "stub-state.json");
+  writeJson(stateFile, {
+    appendOnSend: true,
+    errorAfterSend: busyMsg,
+    nextLaunchSessionId: newFailoverSid,
+    reads: {
+      [oldBusySid]: {
+        ok: true,
+        result: {
+          orcaSessionId: oldBusySid,
+          agent: "codex",
+          state: "done",
+          entries: [
+            { kind: "message", role: "user", text: "同意按此版继续" },
+            { kind: "message", role: "assistant", text: "正在生成样张" },
+            { kind: "error", text: busyMsg },
+          ],
+        },
+      },
+      [normalSid]: {
+        ok: true,
+        result: {
+          orcaSessionId: normalSid,
+          agent: "antigravity",
+          state: "working",
+          entries: [{ kind: "message", role: "user", text: "开始" }],
+        },
+      },
+    },
+  });
+
+  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile);
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    runtimePollMs: 180,
+    autoRetryDelayMs: 80,
+    statePollMs: 0,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const readCalls = () => {
+    if (!fs.existsSync(logFile)) return [];
+    return fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l).args);
+  };
+
+  // 1. 无人打开网页时，后台仍自动检测并退避重试 2 次，第 3 次严格止损进入 stalled_error
+  const stalledProj = await waitFor(async () => {
+    const res = await httpRequest(`${baseUrl}/api/projects/${slugBusy}`);
+    const alert = res.json?.project?.sessionAlert;
+    return alert?.state === "stalled_error" ? res.json.project : null;
+  }, { timeoutMs: 4500, intervalMs: 50 });
+
+  assert.ok(stalledProj, "应在连续两轮无进展后严格进入 stalled_error");
+  assert.ok(stalledProj.sessionAlert.consecutiveFailures >= 2);
+  assert.equal(stalledProj.sessionAlert.errorText, busyMsg);
+
+  // 再多等待 3 个轮询周期，确认绝不会发出第 3 次「继续」
+  await new Promise((r) => setTimeout(r, 600));
+  const autoSendCalls = readCalls().filter((a) => a[0] === "agent" && a[1] === "send" && a[2] === oldBusySid);
+  assert.equal(autoSendCalls.length, 2, `应严格只自动发送 2 次继续，实际 ${autoSendCalls.length}`);
+  assert.equal(autoSendCalls[0][3], "继续");
+  assert.equal(autoSendCalls[1][3], "继续");
+
+  const eventsText = fs.readFileSync(path.join(projBusyDir, ".workbench", "events.jsonl"), "utf8");
+  const autoRetryEvents = eventsText.trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.kind === "session_auto_retry");
+  assert.equal(autoRetryEvents.length, 2);
+
+  // 列表摘要应标红并排在普通运行项目之前
+  const listRes = await httpRequest(`${baseUrl}/api/projects`);
+  assert.equal(listRes.json.projects[0].slug, slugBusy);
+  assert.equal(listRes.json.projects[0].hasSessionAlert, true);
+  assert.equal(listRes.json.projects[0].sessionAlertState, "stalled_error");
+
+  // 2. 手动重试发送指定唤醒词
+  // 先更新桩状态模拟手动唤醒后恢复 working，避免下一拍立刻重新亮红
+  const curStubCfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  curStubCfg.reads[oldBusySid].result.state = "working";
+  writeJson(stateFile, curStubCfg);
+
+  const retryRes = await httpRequest(`${baseUrl}/api/projects/${slugBusy}/session/retry`, {
+    method: "POST",
+    headers,
+    json: { prompt: "继续执行其余8张" },
+  });
+  assert.equal(retryRes.status, 200);
+  assert.equal(retryRes.json.ok, true);
+  const afterManualSends = readCalls().filter((a) => a[0] === "agent" && a[1] === "send" && a[2] === oldBusySid);
+  assert.equal(afterManualSends.length, 3);
+  assert.equal(afterManualSends[2][3], "继续执行其余8张");
+
+  const afterRetryDetail = await httpRequest(`${baseUrl}/api/projects/${slugBusy}`);
+  assert.equal(afterRetryDetail.json.project.sessionAlert, null, "手动唤醒后应立即清除当前告警横幅");
+
+  // 3. 换模型启动失败时绝不破坏原会话绑定
+  const failCfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  failCfg.failLaunch = true;
+  writeJson(stateFile, failCfg);
+  const failSwitchRes = await httpRequest(`${baseUrl}/api/projects/${slugBusy}/session/switch-model`, {
+    method: "POST",
+    headers,
+    json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
+  });
+  assert.equal(failSwitchRes.status, 502);
+  assert.equal(app.db.getSession(slugBusy), null, "启动失败时不得写入新会话映射");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projBusyDir, ".workbench", "state.json"), "utf8")).orca.sessionId, oldBusySid);
+
+  // 4. 一键换宿主/模型原地接力续跑成功
+  failCfg.failLaunch = false;
+  failCfg.reads[newFailoverSid] = {
+    ok: true,
+    result: { orcaSessionId: newFailoverSid, agent: "antigravity", state: "working", entries: [] },
+  };
+  writeJson(stateFile, failCfg);
+
+  const switchRes = await httpRequest(`${baseUrl}/api/projects/${slugBusy}/session/switch-model`, {
+    method: "POST",
+    headers,
+    json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high", note: "继续完成剩余样张" },
+  });
+  assert.equal(switchRes.status, 200, JSON.stringify(switchRes.json));
+  assert.equal(switchRes.json.sessionId, newFailoverSid);
+
+  const launchCalls = readCalls().filter((a) => a[0] === "agent" && a[1] === "launch");
+  assert.equal(launchCalls.length, 2, "应有 1 次失败 launch 与 1 次成功 launch");
+  const launchCall = launchCalls[launchCalls.length - 1];
+  assert.equal(launchCall[launchCall.indexOf("--agent") + 1], "antigravity");
+  assert.equal(launchCall[launchCall.indexOf("--model") + 1], "gemini-4-carbon");
+  assert.equal(launchCall[launchCall.indexOf("--effort") + 1], "high");
+  const promptArg = launchCall[launchCall.indexOf("--prompt") + 1];
+  assert.ok(promptArg.includes("/scenic-history-video"));
+  assert.ok(promptArg.includes(projBusyDir));
+  assert.ok(promptArg.includes("严禁重新初始化"));
+  assert.ok(promptArg.includes("覆盖或删除已有文件"));
+  assert.ok(promptArg.includes("继续完成剩余样张"));
+
+  assert.equal(app.db.getSession(slugBusy).sessionId, newFailoverSid);
+  const updatedState = JSON.parse(fs.readFileSync(path.join(projBusyDir, ".workbench", "state.json"), "utf8"));
+  assert.equal(updatedState.orca.sessionId, newFailoverSid);
+  assert.equal(updatedState.orca.previousSessionId, oldBusySid);
+  assert.match(fs.readFileSync(path.join(projBusyDir, "DECISIONS.md"), "utf8"), /session-failover/);
+
+  // 切换后发消息路由到新 sessionId
+  const msgAfterSwitch = await httpRequest(`${baseUrl}/api/projects/${slugBusy}/message`, {
+    method: "POST",
+    headers,
+    json: { text: "新会话你好" },
+  });
+  assert.equal(msgAfterSwitch.status, 200);
+  const newSessionSend = readCalls().filter((a) => a[0] === "agent" && a[1] === "send" && a[2] === newFailoverSid);
+  assert.equal(newSessionSend.length, 1);
+  assert.equal(newSessionSend[0][3], "新会话你好");
+});
+
+test("non-transient 401 error and disabled autoRetryBusy perform zero automatic retries", async (t) => {
+  const tmp = fixtureDir("wb-noretry-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const slugAuth = "demo-auth-401";
+  const sidAuth = "orca_session_id:aaaa0000-0000-0000-0000-000000000401";
+  writeJson(path.join(travelRoot, "projects", slugAuth, ".workbench", "state.json"), {
+    schema: 1,
+    slug: slugAuth,
+    title: "鉴权失败项目",
+    skill: "scenic-history-video",
+    status: "running",
+    currentStageLabel: "Step 2 · 配音中",
+    tracks: { main: { status: "running", stage: "Step 2 · 配音中" } },
+    orca: { mode: "direct", sessionId: sidAuth, chatId: sidAuth.replace("orca_session_id:", ""), hostId: "codex" },
+    pendingGate: null,
+  });
+
+  const slugBusyOff = "demo-busy-disabled";
+  const sidBusyOff = "orca_session_id:bbbb0000-0000-0000-0000-000000000429";
+  writeJson(path.join(travelRoot, "projects", slugBusyOff, ".workbench", "state.json"), {
+    schema: 1,
+    slug: slugBusyOff,
+    title: "关闭重试项目",
+    skill: "scenic-history-video",
+    status: "running",
+    currentStageLabel: "Step 2 · 配音中",
+    tracks: { main: { status: "running", stage: "Step 2 · 配音中" } },
+    orca: { mode: "direct", sessionId: sidBusyOff, chatId: sidBusyOff.replace("orca_session_id:", ""), hostId: "codex" },
+    pendingGate: null,
+  });
+
+  const stateFile = path.join(binDir, "stub-state.json");
+  writeJson(stateFile, {
+    reads: {
+      [sidAuth]: {
+        ok: true,
+        result: {
+          orcaSessionId: sidAuth,
+          agent: "codex",
+          state: "done",
+          entries: [
+            { kind: "message", role: "user", text: "继续" },
+            { kind: "error", text: "401 Unauthorized: invalid_api_key" },
+          ],
+        },
+      },
+      [sidBusyOff]: {
+        ok: true,
+        result: {
+          orcaSessionId: sidBusyOff,
+          agent: "codex",
+          state: "done",
+          entries: [
+            { kind: "message", role: "user", text: "继续" },
+            { kind: "error", text: "Codex couldn't respond because the service is busy." },
+          ],
+        },
+      },
+    },
+  });
+
+  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile);
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    runtimePollMs: 160,
+    autoRetryDelayMs: 60,
+    statePollMs: 0,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  // 立即关闭自动重试偏好
+  const setRes = await httpRequest(`${baseUrl}/api/settings/recovery`, {
+    method: "POST",
+    headers,
+    json: { autoRetryBusy: false },
+  });
+  assert.equal(setRes.status, 200);
+  assert.equal(setRes.json.recoverySettings.autoRetryBusy, false);
+
+  const bootRes = await httpRequest(`${baseUrl}/api/bootstrap`);
+  assert.equal(bootRes.json.recoverySettings.autoRetryBusy, false);
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const bothStalled = await waitFor(async () => {
+    const a = await httpRequest(`${baseUrl}/api/projects/${slugAuth}`);
+    const b = await httpRequest(`${baseUrl}/api/projects/${slugBusyOff}`);
+    return (
+      a.json?.project?.sessionAlert?.state === "stalled_error" &&
+      b.json?.project?.sessionAlert?.state === "stalled_error"
+    );
+  }, { timeoutMs: 3000, intervalMs: 50 });
+
+  assert.ok(bothStalled, "非临时错误与关闭自动重试后的繁忙错误都应直接进入 stalled_error");
+  await new Promise((r) => setTimeout(r, 350));
+  const sends = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
+    .map((l) => JSON.parse(l).args)
+    .filter((a) => a[0] === "agent" && a[1] === "send");
+  assert.equal(sends.length, 0, "不得发出任何自动重试消息");
 });

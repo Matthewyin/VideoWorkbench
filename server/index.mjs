@@ -25,10 +25,10 @@ import {
   isValidListenHost,
   resolveSafeBaseUrl,
 } from "./lan-auth.mjs";
-import { createOrcaBridge } from "./orca-bridge.mjs";
+import { createOrcaBridge, triggerPrefixForAgent } from "./orca-bridge.mjs";
 import { renderQrSvg } from "./qr-svg.mjs";
 import { createRemoteProbe } from "./remote-probe.mjs";
-import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects } from "./scanner.mjs";
+import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects, sortSummaries } from "./scanner.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -275,6 +275,30 @@ function buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot
   return `${parts.join("；")}\n\n需求：${brief}${wbGuide}`;
 }
 
+function buildFailoverPrompt({ proj, hostId, oldSessionId, note, repoRoot = REPO_ROOT }) {
+  const prefix = triggerPrefixForAgent(hostId);
+  const projectDir = proj.paths.main;
+  const wbStateScript = path.join(repoRoot, "scripts/wb_state.py");
+  const wbSignScript = path.join(repoRoot, "scripts/wb_sign.py");
+  const lines = [
+    `${prefix}${proj.skill}`,
+    `项目 slug: ${proj.slug}`,
+    `项目目录: ${projectDir}`,
+    `当前阶段: ${proj.currentStageLabel || proj.status || "未知"}`,
+    `交接类型: 跨模型原地接力续跑${oldSessionId ? `（原会话 ${oldSessionId} 异常中断或由主人手动切换）` : ""}`,
+    "",
+    "【原地接力硬性纪律】",
+    "1. 严禁重新初始化、覆盖或删除已有文件与已落签回执。",
+    "2. 请先只读读取项目目录下的 `.workbench/state.json`、`DECISIONS.md`、`HANDOFF.md`（若存在）、`reviews/` 及最新产物，核清已完成工序与当前断点。",
+    "3. 直接从断点继续执行后续步骤，严禁重跑已通过且已落签的步骤；仅存草稿，禁止发布。",
+    `4. 继续调用 \`python3 ${wbStateScript} patch --project "${projectDir}" --json '...'\` 同步实时进度与门禁；引擎门禁落签共用 \`python3 ${wbSignScript}\`。`,
+  ];
+  if (note) {
+    lines.push("", `【主人补充要求】${note}`);
+  }
+  return lines.join("\n");
+}
+
 function loadOrCreateCsrfToken(dataDir) {
   const tokenPath = path.join(dataDir, "csrf-token");
   try {
@@ -304,6 +328,8 @@ export function createWorkbenchServer({
   openBin = process.env.WORKBENCH_OPEN_BIN || (process.platform === "darwin" ? "open" : "xdg-open"),
   allowLan = false,
   statePollMs = 2500,
+  runtimePollMs = 8000,
+  autoRetryDelayMs = 12000,
 } = {}) {
   if (!isValidListenHost(host)) {
     throw new Error(`Refusing to bind invalid host "${host}". Only loopback, 0.0.0.0, ::, or a local network interface address is allowed.`);
@@ -327,6 +353,83 @@ export function createWorkbenchServer({
   let runtimeTimer = null;
   let stateWatchTimer = null;
   let lastBroadcastFingerprint = "";
+  let closed = false;
+  let healthPollBusy = false;
+  const sessionHealthMap = new Map();
+  const retryTimers = new Map();
+
+  function getRecoverySettings() {
+    const saved = db.getKv("recovery_settings", null);
+    return {
+      autoRetryBusy: saved && typeof saved.autoRetryBusy === "boolean" ? saved.autoRetryBusy : true,
+      maxAutoRetries: 2,
+    };
+  }
+
+  function cancelRetryTimer(slug) {
+    const timer = retryTimers.get(slug);
+    if (timer) {
+      clearTimeout(timer);
+      retryTimers.delete(slug);
+    }
+  }
+
+  function getPublicSessionAlert(slug) {
+    const entry = sessionHealthMap.get(slug);
+    if (!entry || (entry.state !== "retrying" && entry.state !== "stalled_error")) return null;
+    return {
+      state: entry.state,
+      sessionId: entry.sessionId,
+      agent: entry.agent || null,
+      errorText: entry.errorText || "",
+      isTransient: Boolean(entry.isTransient),
+      consecutiveFailures: entry.consecutiveFailures || 0,
+      maxAttempts: entry.maxAttempts || 2,
+      attempt: entry.consecutiveFailures || 0,
+      nextRetryAt: entry.nextRetryAt || null,
+      detectedAt: entry.detectedAt || null,
+      lastCheckedAt: entry.lastCheckedAt || null,
+    };
+  }
+
+  function applySessionAlertsOverlay(scanned) {
+    if (!scanned) return scanned;
+    const detailsBySlug = new Map();
+    for (const [slug, detail] of scanned.detailsBySlug.entries()) {
+      const alert = getPublicSessionAlert(slug);
+      detailsBySlug.set(slug, { ...detail, sessionAlert: alert });
+    }
+    const projects = sortSummaries(
+      scanned.projects.map((p) => {
+        const alert = getPublicSessionAlert(p.slug);
+        return {
+          ...p,
+          hasSessionAlert: Boolean(alert),
+          sessionAlertState: alert?.state || null,
+        };
+      }),
+    );
+    return { ...scanned, projects, detailsBySlug };
+  }
+
+  function emitProjectUpdatedNow(reason, slug = null) {
+    if (closed) return;
+    lastScanAt = 0;
+    try {
+      const scanned = refreshScan({ force: true });
+      syncProjectWatchers(scanned);
+      lastBroadcastFingerprint = computeProjectsFingerprint(scanned);
+      broadcastSse("project_updated", {
+        reason,
+        ...(slug ? { slug } : {}),
+        externalVolumeMounted: scanned.externalVolumeMounted,
+        count: scanned.projects.length,
+        at: new Date().toISOString(),
+      });
+    } catch {
+      // 避免广播异常影响常驻服务
+    }
+  }
 
   function broadcastSse(eventName, payload) {
     const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -363,6 +466,12 @@ export function createWorkbenchServer({
           verdict: a.verdict || "",
           updatedAt: a.updatedAt || "",
         })),
+        sessionAlert: p.sessionAlert ? {
+          state: p.sessionAlert.state,
+          consecutiveFailures: p.sessionAlert.consecutiveFailures,
+          errorText: p.sessionAlert.errorText,
+          nextRetryAt: p.sessionAlert.nextRetryAt,
+        } : null,
         processDocsCount: Array.isArray(p.cabinets?.processDocs) ? p.cabinets.processDocs.length : 0,
         videosCount: Array.isArray(p.cabinets?.videos) ? p.cabinets.videos.length : 0,
       }));
@@ -414,10 +523,10 @@ export function createWorkbenchServer({
 
   function refreshScan({ force = false, orcaSessionMap = null } = {}) {
     const now = Date.now();
-    if (!force && lastScan && now - lastScanAt < 1500) return lastScan;
+    if (!force && lastScan && now - lastScanAt < 1500) return applySessionAlertsOverlay(lastScan);
     lastScan = scanAllProjects({ db, orcaSessionMap, remoteProbe });
     lastScanAt = now;
-    return lastScan;
+    return applySessionAlertsOverlay(lastScan);
   }
 
   function scheduleRefreshBroadcast(reason = "fs_change") {
@@ -502,11 +611,208 @@ export function createWorkbenchServer({
     stateWatchTimer.unref?.();
   }
 
+  function scheduleAutoRetry({ slug, sessionId, attempt, maxAttempts, errorText }) {
+    cancelRetryTimer(slug);
+    const delay = Math.max(0, Number(autoRetryDelayMs) || 0);
+    const timer = setTimeout(async () => {
+      retryTimers.delete(slug);
+      if (closed) return;
+      try {
+        const latestScanned = refreshScan({ force: true });
+        const latestProj = latestScanned.detailsBySlug.get(slug);
+        if (
+          !latestProj ||
+          latestProj.readOnlyLegacy ||
+          latestProj.cachedOffline ||
+          latestProj.pendingGates.length > 0 ||
+          latestProj.orca?.sessionId !== sessionId
+        ) {
+          sessionHealthMap.delete(slug);
+          emitProjectUpdatedNow("session_retry_cancelled", slug);
+          return;
+        }
+        const curEntry = sessionHealthMap.get(slug);
+        if (!curEntry || curEntry.sessionId !== sessionId || curEntry.state !== "retrying") {
+          return;
+        }
+        const settings = getRecoverySettings();
+        if (!settings.autoRetryBusy) {
+          sessionHealthMap.set(slug, {
+            ...curEntry,
+            state: "stalled_error",
+            nextRetryAt: null,
+            lastCheckedAt: new Date().toISOString(),
+          });
+          emitProjectUpdatedNow("session_stalled_error", slug);
+          return;
+        }
+
+        const recheck = await orcaBridge.inspectSessionHealth(sessionId);
+        if (closed) return;
+        if (!recheck.ok) return;
+        if (!recheck.hasError) {
+          sessionHealthMap.delete(slug);
+          emitProjectUpdatedNow("session_recovered", slug);
+          return;
+        }
+
+        const sendRes = await orcaBridge.sendMessage(sessionId, "继续");
+        if (closed) return;
+        if (fs.existsSync(path.join(latestProj.paths.main, ".workbench", "state.json"))) {
+          await gateSigner.recordEvent(latestProj.paths.main, "session_auto_retry", {
+            attempt,
+            maxAttempts,
+            error: recheck.errorText || errorText,
+            sessionId,
+            ok: sendRes.ok,
+            receiptId: sendRes.receiptId || null,
+          });
+        }
+        const nextState = !sendRes.ok && attempt >= maxAttempts ? "stalled_error" : "retrying";
+        sessionHealthMap.set(slug, {
+          ...curEntry,
+          state: nextState,
+          errorText: recheck.errorText || errorText,
+          nextRetryAt: null,
+          lastCheckedAt: new Date().toISOString(),
+        });
+        emitProjectUpdatedNow("session_auto_retry_sent", slug);
+      } catch {
+        // 避免定时器回调异常影响常驻服务
+      }
+    }, delay);
+    timer.unref?.();
+    retryTimers.set(slug, timer);
+  }
+
+  async function inspectActiveSessionsHealth(scanned) {
+    if (closed || healthPollBusy) return;
+    healthPollBusy = true;
+    try {
+      const settings = getRecoverySettings();
+      const maxAttempts = settings.maxAutoRetries || 2;
+      const candidates = [...scanned.detailsBySlug.values()]
+        .filter((p) => (
+          !p.readOnlyLegacy &&
+          !p.cachedOffline &&
+          p.pendingGates.length === 0 &&
+          p.status === "running" &&
+          Boolean(p.orca?.sessionId)
+        ))
+        .slice(0, 3);
+      const candidateSlugs = new Set(candidates.map((p) => p.slug));
+      let changed = false;
+
+      // 清理已不再活跃或已更换状态的旧告警
+      for (const [slug] of sessionHealthMap) {
+        if (!candidateSlugs.has(slug)) {
+          cancelRetryTimer(slug);
+          sessionHealthMap.delete(slug);
+          changed = true;
+        }
+      }
+
+      for (const proj of candidates) {
+        if (closed) return;
+        const slug = proj.slug;
+        const sessionId = proj.orca.sessionId;
+        const prev = sessionHealthMap.get(slug);
+        if (prev && prev.sessionId !== sessionId) {
+          cancelRetryTimer(slug);
+          sessionHealthMap.delete(slug);
+          changed = true;
+        }
+        // 等待退避重试期间不重复递增计数或重复挂载定时器
+        if (retryTimers.has(slug)) continue;
+
+        const health = await orcaBridge.inspectSessionHealth(sessionId);
+        if (closed) return;
+        if (!health.ok) continue;
+
+        const nowIso = new Date().toISOString();
+        if (!health.hasError) {
+          if (sessionHealthMap.has(slug)) {
+            cancelRetryTimer(slug);
+            sessionHealthMap.delete(slug);
+            changed = true;
+          }
+          continue;
+        }
+
+        const current = sessionHealthMap.get(slug);
+        const memFailures = current && current.sessionId === sessionId ? (current.consecutiveFailures || 0) : 0;
+        const failures = Math.max(memFailures, health.trailingRetryFailures || 0);
+        const detectedAt = current?.detectedAt || nowIso;
+
+        if (settings.autoRetryBusy && health.isTransient && failures < maxAttempts) {
+          const nextAttempt = failures + 1;
+          const nextRetryAt = new Date(Date.now() + Math.max(0, Number(autoRetryDelayMs) || 0)).toISOString();
+          sessionHealthMap.set(slug, {
+            state: "retrying",
+            sessionId,
+            agent: health.agent || proj.orca?.hostId || null,
+            errorText: health.errorText || "服务繁忙，正在尝试恢复",
+            isTransient: true,
+            consecutiveFailures: nextAttempt,
+            maxAttempts,
+            nextRetryAt,
+            detectedAt,
+            lastCheckedAt: nowIso,
+          });
+          scheduleAutoRetry({
+            slug,
+            sessionId,
+            attempt: nextAttempt,
+            maxAttempts,
+            errorText: health.errorText || "",
+          });
+          changed = true;
+        } else {
+          cancelRetryTimer(slug);
+          const nextEntry = {
+            state: "stalled_error",
+            sessionId,
+            agent: health.agent || proj.orca?.hostId || null,
+            errorText: health.errorText || "会话异常中断",
+            isTransient: Boolean(health.isTransient),
+            consecutiveFailures: failures,
+            maxAttempts,
+            nextRetryAt: null,
+            detectedAt,
+            lastCheckedAt: nowIso,
+          };
+          const sameStalled =
+            current &&
+            current.state === "stalled_error" &&
+            current.sessionId === sessionId &&
+            current.errorText === nextEntry.errorText &&
+            current.consecutiveFailures === nextEntry.consecutiveFailures;
+          sessionHealthMap.set(slug, nextEntry);
+          if (!sameStalled) changed = true;
+        }
+      }
+
+      if (changed && !closed) {
+        emitProjectUpdatedNow("session_health_changed");
+      }
+    } catch {
+      // 避免健康巡检异常影响常驻服务
+    } finally {
+      healthPollBusy = false;
+    }
+  }
+
   function startRuntimeLoop() {
     if (runtimeTimer) return;
+    const pollMs = Number(runtimePollMs);
+    if (!Number.isFinite(pollMs) || pollMs <= 0) return;
     runtimeTimer = setInterval(async () => {
-      if (sseClients.size === 0) return;
+      if (closed) return;
       const scanned = refreshScan({ force: false });
+      // 即使没有打开网页，也持续检测本地活跃主控会话健康状态以自动救活临时繁忙
+      await inspectActiveSessionsHealth(scanned);
+      if (closed || sseClients.size === 0) return;
+
       const activeRemote = [...scanned.detailsBySlug.values()].filter(
         (p) => !p.readOnlyLegacy && !p.cachedOffline && p.status === "running",
       );
@@ -537,7 +843,7 @@ export function createWorkbenchServer({
         orcaOk: orcaRes ? orcaRes.ok : null,
         probes: probeUpdates,
       });
-    }, 8000);
+    }, pollMs);
     runtimeTimer.unref?.();
   }
 
@@ -805,8 +1111,22 @@ export function createWorkbenchServer({
           isLoopback: isDirectLoopbackRequest(req),
           lanEnabled,
           lanReachable: !isLoopbackHost(host),
+          recoverySettings: getRecoverySettings(),
           counts,
         });
+      }
+
+      // 1b. POST /api/settings/recovery（临时繁忙自动退避重试开关）
+      if (req.method === "POST" && pathname === "/api/settings/recovery") {
+        const body = await readJsonBody(req);
+        if (typeof body?.autoRetryBusy !== "boolean") {
+          logServerError(req, pathname, 400, "-", "invalid_recovery_settings");
+          return sendJson(res, 400, { ok: false, error: "invalid_recovery_settings" });
+        }
+        const next = { autoRetryBusy: body.autoRetryBusy, maxAutoRetries: 2 };
+        db.setKv("recovery_settings", next);
+        emitProjectUpdatedNow("recovery_settings_updated");
+        return sendJson(res, 200, { ok: true, recoverySettings: next });
       }
 
       // 2. GET /api/agents
@@ -1240,6 +1560,153 @@ export function createWorkbenchServer({
         return sendJson(res, 200, sendRes);
       }
 
+      // 7b. POST /api/projects/:slug/session/retry（手动一键唤醒原会话）
+      const retryMatch = /^\/api\/projects\/([^/]+)\/session\/retry$/.exec(pathname);
+      if (req.method === "POST" && retryMatch) {
+        const slug = retryMatch[1];
+        const body = await readJsonBody(req);
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
+        if (proj.readOnlyLegacy) {
+          logServerError(req, pathname, 400, slug, "legacy_project_read_only");
+          return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        }
+        const sessionId = proj.orca?.sessionId || null;
+        if (!sessionId) {
+          logServerError(req, pathname, 409, slug, "session_not_bound");
+          return sendJson(res, 409, { ok: false, error: "session_not_bound" });
+        }
+        const cleanPrompt = String(body?.prompt ?? "继续").trim() || "继续";
+        cancelRetryTimer(slug);
+        const sendRes = await orcaBridge.sendMessage(sessionId, cleanPrompt);
+        if (!sendRes.ok) {
+          const errMsg = sendRes.error || "orca_send_failed";
+          logServerError(req, pathname, 502, slug, errMsg);
+          return sendJson(res, 502, { ok: false, error: errMsg });
+        }
+        if (fs.existsSync(path.join(proj.paths.main, ".workbench", "state.json"))) {
+          await gateSigner.recordEvent(proj.paths.main, "session_manual_retry", {
+            sessionId,
+            prompt: cleanPrompt,
+            receiptId: sendRes.receiptId || null,
+          });
+        }
+        sessionHealthMap.delete(slug);
+        emitProjectUpdatedNow("session_manual_retry", slug);
+        return sendJson(res, 200, { ok: true, receiptId: sendRes.receiptId || null });
+      }
+
+      // 7c. POST /api/projects/:slug/session/switch-model（一键换宿主/模型原地接力续跑）
+      const switchMatch = /^\/api\/projects\/([^/]+)\/session\/switch-model$/.exec(pathname);
+      if (req.method === "POST" && switchMatch) {
+        const slug = switchMatch[1];
+        const body = await readJsonBody(req);
+        const hostId = String(body?.hostId || "").trim();
+        if (!hostId) {
+          logServerError(req, pathname, 400, slug, "missing_host_id");
+          return sendJson(res, 400, { ok: false, error: "missing_host_id" });
+        }
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
+        if (proj.readOnlyLegacy) {
+          logServerError(req, pathname, 400, slug, "legacy_project_read_only");
+          return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        }
+        const rawMode = String(body?.mode || proj.orca?.mode || "direct").trim();
+        const targetMode = rawMode === "pm" || rawMode === "direct" ? rawMode : "direct";
+        const modelId = body?.modelId ? String(body.modelId).trim() : null;
+        const effort = body?.effort ? String(body.effort).trim() : null;
+        const note = body?.note ? String(body.note).trim() : "";
+        const oldSessionId = proj.orca?.sessionId || null;
+
+        const prompt = buildFailoverPrompt({ proj, hostId, oldSessionId, note, repoRoot });
+        const launchRes = await orcaBridge.launchSession({
+          mode: targetMode,
+          worktreePath: path.dirname(proj.paths.main),
+          targetKind: proj.skill === "scenic-history-video" ? "travel" : "video",
+          hostId,
+          modelId,
+          effort,
+          prompt,
+        });
+        if (!launchRes.ok) {
+          const errMsg = launchRes.error || "orca_launch_failed";
+          logServerError(req, pathname, 502, slug, errMsg);
+          return sendJson(res, 502, { ok: false, error: errMsg });
+        }
+
+        // 仅在新会话确认启动成功后才取消旧定时器并切换绑定，避免启动失败破坏原会话
+        cancelRetryTimer(slug);
+        db.upsertSession({
+          slug,
+          mode: targetMode,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          itemId: launchRes.itemId,
+          hostId,
+          modelId,
+          effort,
+          projectPath: proj.paths.main,
+          skill: proj.skill,
+        });
+
+        if (fs.existsSync(path.join(proj.paths.main, ".workbench", "state.json"))) {
+          await gateSigner.patchState(proj.paths.main, {
+            status: "running",
+            orca: {
+              mode: targetMode,
+              sessionId: launchRes.sessionId,
+              chatId: launchRes.chatId,
+              itemId: launchRes.itemId,
+              hostId,
+              modelId,
+              effort,
+              previousSessionId: oldSessionId,
+            },
+          });
+          await gateSigner.recordEvent(proj.paths.main, "session_switched", {
+            previousSessionId: oldSessionId,
+            sessionId: launchRes.sessionId,
+            chatId: launchRes.chatId,
+            hostId,
+            modelId,
+            effort,
+            mode: targetMode,
+            ...(note ? { note } : {}),
+          });
+        }
+
+        appendDecisionRow(proj.paths.main, {
+          scope: "session-failover",
+          decision: `主控会话接力切换至 ${hostId}${modelId ? ` / ${modelId}` : ""}${effort ? ` (${effort})` : ""}`,
+          decider: "user (workbench)",
+          note: [
+            oldSessionId ? `原会话 ${oldSessionId}` : "",
+            launchRes.sessionId ? `新会话 ${launchRes.sessionId}` : "",
+            note,
+          ].filter(Boolean).join("；"),
+        });
+
+        sessionHealthMap.delete(slug);
+        emitProjectUpdatedNow("session_switched", slug);
+        return sendJson(res, 200, {
+          ok: true,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          hostId,
+          modelId,
+          effort,
+        });
+      }
+
       // 8a. POST /api/projects/:slug/remote/probe
       const probeMatch = /^\/api\/projects\/([^/]+)\/remote\/probe$/.exec(pathname);
       if (req.method === "POST" && probeMatch) {
@@ -1550,9 +2017,15 @@ export function createWorkbenchServer({
       return { host, port: typeof addr === "object" && addr ? addr.port : port };
     },
     async close() {
+      closed = true;
       if (stateWatchTimer) clearInterval(stateWatchTimer);
       if (runtimeTimer) clearInterval(runtimeTimer);
       if (broadcastTimer) clearTimeout(broadcastTimer);
+      for (const timer of retryTimers.values()) {
+        clearTimeout(timer);
+      }
+      retryTimers.clear();
+      sessionHealthMap.clear();
       for (const w of projectWatchers.values()) {
         try {
           w.close();

@@ -1439,6 +1439,9 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
       sessionId,
       chatId,
       itemId,
+      hostId: dbSession?.hostId || wbState?.orca?.hostId || null,
+      modelId: dbSession?.modelId || wbState?.orca?.modelId || null,
+      effort: dbSession?.effort || wbState?.orca?.effort || null,
       liveState,
     },
     tracksSummary,
@@ -1528,10 +1531,16 @@ function buildStandaloneMinitoolDetail(slug, tool, templates, db) {
 }
 
 export function sortSummaries(summaries) {
-  const rank = { needs_user: 0, running: 1, archived: 2, legacy: 3 };
+  const rank = (item) => {
+    if (item.status === "needs_user" || item.sessionAlertState === "stalled_error") return 0;
+    if (item.status === "running") return 1;
+    if (item.status === "archived") return 2;
+    if (item.status === "legacy") return 3;
+    return 4;
+  };
   return [...summaries].sort((a, b) => {
-    const ra = rank[a.status] ?? 4;
-    const rb = rank[b.status] ?? 4;
+    const ra = rank(a);
+    const rb = rank(b);
     if (ra !== rb) return ra - rb;
     return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
   });

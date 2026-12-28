@@ -7,6 +7,9 @@ import {
   apiDecideGate,
   apiProbeRemote,
   apiSendMessage,
+  apiRetrySession,
+  apiSwitchSessionModel,
+  apiUpdateRecoverySettings,
   apiProjectMessages,
   apiLaunchProject,
   apiOpenLocal,
@@ -18,9 +21,230 @@ import {
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
 
-// 暂存各门禁正在编辑的意见与选项草稿，以及专属会话输入框草稿，防止 SSE 重绘冲刷用户输入
+// 暂存各门禁、会话直发、异常唤醒与换模型表单草稿，防止 SSE 重绘冲刷用户输入
 const gateDrafts = new Map();
 const directMsgDrafts = new Map();
+const retryPromptDrafts = new Map();
+const switchDrafts = new Map();
+
+const FALLBACK_HOSTS = [
+  { id: 'codex', name: 'Codex', models: [{ id: 'default', label: '默认模型', providerFamily: 'openai', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }] },
+  { id: 'antigravity', name: 'Antigravity', models: [{ id: 'default', label: '默认模型', providerFamily: 'google', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }] },
+  { id: 'cursor', name: 'Cursor', models: [{ id: 'default', label: '默认模型', providerFamily: 'other', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }] },
+];
+
+function getAvailableHosts(uiState) {
+  const online = Array.isArray(uiState?.agentsInfo?.hosts) ? uiState.agentsInfo.hosts : [];
+  if (online.length === 0) return FALLBACK_HOSTS;
+  const seen = new Set(online.map((h) => h.id));
+  const merged = [...online];
+  // 补齐常见宿主备选（在线列表未返回时仍保留可选占位）
+  for (const fb of FALLBACK_HOSTS) {
+    if (!seen.has(fb.id)) merged.push(fb);
+  }
+  return merged;
+}
+
+function getSwitchState(project, uiState) {
+  const hosts = getAvailableHosts(uiState);
+  const currentHostId = String(project?.sessionAlert?.agent || project?.orca?.hostId || '').toLowerCase();
+  const saved = switchDrafts.get(project.slug);
+  const preferredHost = hosts.find((h) => h.id.toLowerCase() !== currentHostId && Array.isArray(h.models) && h.models.length > 0 && h.models[0].id !== 'default')
+    || hosts.find((h) => h.id.toLowerCase() !== currentHostId)
+    || hosts[0];
+  const hostId = saved?.hostId && hosts.some((h) => h.id === saved.hostId)
+    ? saved.hostId
+    : (preferredHost?.id || 'antigravity');
+  const hostObj = hosts.find((h) => h.id === hostId) || hosts[0];
+  const models = Array.isArray(hostObj?.models) && hostObj.models.length > 0
+    ? hostObj.models
+    : [{ id: 'default', label: '默认模型', providerFamily: 'other', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }];
+  const modelId = saved?.modelId && models.some((m) => m.id === saved.modelId)
+    ? saved.modelId
+    : models[0].id;
+  const modelObj = models.find((m) => m.id === modelId) || models[0];
+  const efforts = Array.isArray(modelObj?.efforts) && modelObj.efforts.length > 0
+    ? modelObj.efforts
+    : ['low', 'medium', 'high'];
+  const effort = saved?.effort && efforts.includes(saved.effort)
+    ? saved.effort
+    : (efforts.includes(modelObj?.defaultEffort) ? modelObj.defaultEffort : (efforts.includes('high') ? 'high' : efforts[0]));
+  return {
+    hosts,
+    hostId,
+    models,
+    modelId,
+    efforts,
+    effort,
+    note: saved?.note || '',
+  };
+}
+
+function renderSwitchModelForm(prefix, project, uiState, submitLabel = '用新模型接力续跑本片') {
+  const st = getSwitchState(project, uiState);
+  const hostOpts = st.hosts.map((h) => (
+    `<option value="${escapeHtml(h.id)}" ${h.id === st.hostId ? 'selected' : ''}>${escapeHtml(h.name || h.id)}</option>`
+  )).join('');
+  const modelOpts = st.models.map((m) => {
+    const fam = m.providerFamily ? ` [${m.providerFamily}]` : '';
+    return `<option value="${escapeHtml(m.id)}" ${m.id === st.modelId ? 'selected' : ''}>${escapeHtml((m.label || m.id) + fam)}</option>`;
+  }).join('');
+  const effortOpts = st.efforts.map((ef) => (
+    `<option value="${escapeHtml(ef)}" ${ef === st.effort ? 'selected' : ''}>${escapeHtml(ef)}</option>`
+  )).join('');
+
+  return `
+    <div class="wb-switch-form" data-switch-prefix="${escapeHtml(prefix)}">
+      <div class="wb-switch-grid">
+        <label class="wb-switch-field">
+          <span>宿主</span>
+          <select class="wb-select wb-select-full" id="${prefix}SwitchHost" data-switch-role="host">${hostOpts}</select>
+        </label>
+        <label class="wb-switch-field">
+          <span>推理强度</span>
+          <select class="wb-select wb-select-full" id="${prefix}SwitchEffort" data-switch-role="effort">${effortOpts}</select>
+        </label>
+      </div>
+      <label class="wb-switch-field">
+        <span>模型</span>
+        <select class="wb-select wb-select-full" id="${prefix}SwitchModel" data-switch-role="model">${modelOpts}</select>
+      </label>
+      <input type="text" class="wb-input wb-switch-note" id="${prefix}SwitchNote" data-switch-role="note" value="${escapeHtml(st.note)}" placeholder="可选交接备注（如：优先完成剩余样张）">
+      <button type="button" class="wb-btn-secondary wb-btn-full" id="${prefix}SwitchSubmit" data-switch-role="submit">${escapeHtml(submitLabel)}</button>
+    </div>
+  `;
+}
+
+function bindSwitchModelForm(rootEl, prefix, project, uiState, callbacks, onFeedback = null) {
+  const wrap = rootEl?.querySelector(`[data-switch-prefix="${prefix}"]`);
+  if (!wrap) return;
+  const hostSel = wrap.querySelector('[data-switch-role="host"]');
+  const modelSel = wrap.querySelector('[data-switch-role="model"]');
+  const effortSel = wrap.querySelector('[data-switch-role="effort"]');
+  const noteInp = wrap.querySelector('[data-switch-role="note"]');
+  const submitBtn = wrap.querySelector('[data-switch-role="submit"]');
+
+  const syncDraft = (next) => {
+    const cur = switchDrafts.get(project.slug) || {};
+    switchDrafts.set(project.slug, { ...cur, ...next });
+  };
+
+  const refreshModelAndEffort = (nextHostId, keepModelId = '') => {
+    const hosts = getAvailableHosts(uiState);
+    const hostObj = hosts.find((h) => h.id === nextHostId) || hosts[0];
+    const models = Array.isArray(hostObj?.models) && hostObj.models.length > 0
+      ? hostObj.models
+      : [{ id: 'default', label: '默认模型', providerFamily: 'other', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }];
+    const pickedModel = models.find((m) => m.id === keepModelId) || models[0];
+    const efforts = Array.isArray(pickedModel?.efforts) && pickedModel.efforts.length > 0
+      ? pickedModel.efforts
+      : ['low', 'medium', 'high'];
+    const pickedEffort = efforts.includes(pickedModel?.defaultEffort)
+      ? pickedModel.defaultEffort
+      : (efforts.includes('high') ? 'high' : efforts[0]);
+
+    if (modelSel) {
+      modelSel.innerHTML = models.map((m) => {
+        const fam = m.providerFamily ? ` [${m.providerFamily}]` : '';
+        return `<option value="${escapeHtml(m.id)}" ${m.id === pickedModel.id ? 'selected' : ''}>${escapeHtml((m.label || m.id) + fam)}</option>`;
+      }).join('');
+    }
+    if (effortSel) {
+      effortSel.innerHTML = efforts.map((ef) => (
+        `<option value="${escapeHtml(ef)}" ${ef === pickedEffort ? 'selected' : ''}>${escapeHtml(ef)}</option>`
+      )).join('');
+    }
+    syncDraft({ hostId: nextHostId, modelId: pickedModel.id, effort: pickedEffort });
+  };
+
+  hostSel?.addEventListener('change', () => refreshModelAndEffort(hostSel.value, ''));
+  modelSel?.addEventListener('change', () => refreshModelAndEffort(hostSel?.value || '', modelSel.value));
+  effortSel?.addEventListener('change', () => syncDraft({ effort: effortSel.value }));
+  noteInp?.addEventListener('input', () => syncDraft({ note: noteInp.value }));
+
+  submitBtn?.addEventListener('click', async () => {
+    const hostId = hostSel?.value || '';
+    const modelId = modelSel?.value || '';
+    const effort = effortSel?.value || '';
+    const note = noteInp?.value?.trim() || '';
+    if (!hostId) {
+      showToast('请先选择接力宿主', 'error');
+      return;
+    }
+    if (project.readOnlyLegacy) {
+      showToast('历史旧片为只读档案，不支持切换主控会话', 'error');
+      return;
+    }
+    submitBtn.disabled = true;
+    const origText = submitBtn.textContent;
+    submitBtn.textContent = '正在启动新会话...';
+    try {
+      await apiSwitchSessionModel(project.slug, {
+        hostId,
+        modelId: modelId || null,
+        effort: effort || null,
+        note,
+      });
+      switchDrafts.delete(project.slug);
+      onFeedback?.(`已切换至 ${hostId}${modelId ? ` / ${modelId}` : ''} 原地接力续跑`, 'ok');
+      showToast(`已切换至 ${hostId} 接力续跑`, 'ok');
+      callbacks.onRefresh();
+    } catch (err) {
+      onFeedback?.(`切换接力失败：${err.message}`, 'error');
+      showToast(`切换接力失败：${err.message}`, 'error');
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
+  });
+}
+
+function renderSessionAlertPanel(project, uiState) {
+  const alert = project?.sessionAlert;
+  if (!alert) return '';
+  const isRetrying = alert.state === 'retrying';
+  const attempt = Number(alert.attempt || alert.consecutiveFailures || 1);
+  const maxAttempts = Number(alert.maxAttempts || 2);
+  const titleText = isRetrying
+    ? `主控繁忙，正在自动退避重试 (${attempt}/${maxAttempts})`
+    : '主控会话异常中断';
+  const autoRetryEnabled = uiState?.bootstrap?.recoverySettings?.autoRetryBusy !== false;
+  const retryPrompt = retryPromptDrafts.has(project.slug) ? retryPromptDrafts.get(project.slug) : '继续';
+  const statusNote = isRetrying
+    ? '系统将在短暂停顿后自动发送「继续」；若连续两轮无进展将立即停止并等待你决定。'
+    : (alert.isTransient
+      ? '已触发两轮自动重试止损，未再盲发。可再次手动唤醒，或立即跨模型接力续跑。'
+      : '当前报错不属于临时繁忙，已跳过自动重试。请排查登录/额度或直接换模型接力。');
+
+  return `
+    <section class="wb-alert-card ${isRetrying ? 'is-retrying' : ''}" id="wbSessionAlertCard" aria-live="polite">
+      <div class="wb-alert-head">
+        <h2 class="wb-alert-title">${escapeHtml(titleText)}</h2>
+        ${alert.agent ? `<span class="wb-alert-agent">${escapeHtml(alert.agent)}</span>` : ''}
+      </div>
+      <div class="wb-alert-error-box">${escapeHtml(alert.errorText || '会话异常中断')}</div>
+      <p class="wb-subtext" style="margin-top:6px;">${escapeHtml(statusNote)}</p>
+      <div class="wb-alert-toggle">
+        <label class="wb-switch-label">
+          <input type="checkbox" id="autoRetryBusyToggle" ${autoRetryEnabled ? 'checked' : ''}>
+          <span>遇到服务繁忙自动退避重试（最多 2 次）</span>
+        </label>
+      </div>
+      <div class="wb-alert-group">
+        <div class="wb-alert-group-title">动作一 · 原会话一键唤醒</div>
+        <div class="wb-btn-row wb-retry-row">
+          <input type="text" class="wb-input wb-retry-input" id="sessionRetryPrompt" value="${escapeHtml(retryPrompt)}" placeholder="输入唤醒指令，默认继续">
+          <button type="button" class="wb-btn-primary wb-retry-btn" id="sessionRetryBtn">一键发送唤醒原会话</button>
+        </div>
+      </div>
+      <div class="wb-alert-group">
+        <div class="wb-alert-group-title">动作二 · 切换宿主/模型原地接力续跑</div>
+        ${renderSwitchModelForm('alert', project, uiState, '用新模型接力续跑本片')}
+      </div>
+      <div class="wb-feedback wb-hidden" id="sessionAlertFeedback"></div>
+    </section>
+  `;
+}
 
 function buildSteps(project) {
   if (Array.isArray(project?.steps) && project.steps.length > 0) {
@@ -719,10 +943,17 @@ export function bindProbeButton(rootEl, slug, onRefresh) {
 }
 
 function renderMessagesBlock(project, uiState) {
-  const messages = Array.isArray(uiState.messagesBySlug?.[project.slug])
+  const rawMessages = Array.isArray(uiState.messagesBySlug?.[project.slug])
     ? uiState.messagesBySlug[project.slug]
     : (Array.isArray(project?.messages) ? project.messages : []);
+  // 过滤无文本内容的纯工具调用噪音，避免刷屏空白气泡
+  const messages = rawMessages.filter((m) => {
+    const text = String(m?.text ?? m?.content ?? '').trim();
+    if (m?.kind === 'tool' || m?.role === 'tool') return Boolean(text);
+    return true;
+  });
   const sessionId = project?.orca?.sessionId || '';
+  const canSwitch = !project?.readOnlyLegacy;
 
   return `
     <div class="wb-right-section">
@@ -730,12 +961,18 @@ function renderMessagesBlock(project, uiState) {
         <summary>专属 Orca 会话消息流${sessionId ? '' : '（未绑定）'}</summary>
         <div class="wb-msg-list">
           ${messages.length > 0
-            ? messages.map((m) => `
-              <div class="wb-msg-item ${m.role === 'user' || m.role === 'owner' ? 'is-user' : ''}">
-                <div class="wb-msg-role">${escapeHtml(m.role || 'agent')}${m.time ? ` · ${escapeHtml(m.time)}` : ''}</div>
+            ? messages.map((m) => {
+              const isErr = m.role === 'error' || m.kind === 'error';
+              const isUser = m.role === 'user' || m.role === 'owner';
+              const cls = isErr ? 'is-error' : (isUser ? 'is-user' : '');
+              const roleLabel = isErr ? '异常中断' : (m.role || 'agent');
+              return `
+              <div class="wb-msg-item ${cls}">
+                <div class="wb-msg-role">${escapeHtml(roleLabel)}${m.time ? ` · ${escapeHtml(m.time)}` : ''}</div>
                 <div>${escapeHtml(m.text || m.content || '')}</div>
               </div>
-            `).join('')
+            `;
+            }).join('')
             : `<p class="wb-subtext">暂无消息记录。${sessionId ? '可点击下方刷新或直接发消息干预。' : '在片库立项后将自动绑定独立会话。'}</p>`}
         </div>
         <div class="wb-btn-row" style="margin-top:6px;">
@@ -745,6 +982,12 @@ function renderMessagesBlock(project, uiState) {
           <button type="button" class="wb-btn-secondary" id="sendDirectMsgBtn" ${sessionId ? '' : 'disabled'}>发送消息</button>
           <button type="button" class="wb-btn-secondary" id="refreshMsgsBtn">同步消息</button>
         </div>
+        ${canSwitch ? `
+          <details class="wb-details wb-switch-inline" ${uiState.msgSwitchOpen ? 'open' : ''} id="msgSwitchDetails">
+            <summary>更换主控模型接力续跑</summary>
+            ${renderSwitchModelForm('msg', project, uiState, '用新模型接力续跑本片')}
+          </details>
+        ` : ''}
       </details>
     </div>
   `;
@@ -793,6 +1036,9 @@ export function renderCockpit(container, project, uiState, callbacks) {
   }
   const restoreDirectMsgFocus = prevActive?.id === 'directMsgInput' && prevDirectInput?.dataset?.slug === project.slug
     ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
+    : null;
+  const restoreInputFocusId = ['sessionRetryPrompt', 'alertSwitchNote', 'msgSwitchNote'].includes(prevActive?.id)
+    ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
 
   const spineSteps = steps.filter((s) => s.group !== 'branch');
@@ -861,6 +1107,11 @@ export function renderCockpit(container, project, uiState, callbacks) {
           <span class="wb-meta-tag">${escapeHtml(skillLabel(project.skill))}</span>
           <span class="wb-meta-tag is-nowrap">${colorDotHtml}${escapeHtml(bgColorRaw)}</span>
           <span class="wb-meta-tag is-nowrap">${escapeHtml(sessionText)}</span>
+          ${project.sessionAlert?.state === 'stalled_error'
+            ? `<span class="wb-meta-tag is-nowrap is-alert">会话中断</span>`
+            : project.sessionAlert?.state === 'retrying'
+              ? `<span class="wb-meta-tag is-nowrap is-retrying">自动重试中</span>`
+              : ''}
         </div>
         <div class="wb-spine-progress">
           <div class="wb-spine-progress-head">
@@ -894,6 +1145,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
     <div class="wb-splitter" id="wbSplitterRight" role="separator" aria-orientation="vertical" aria-label="拖拽调整右栏宽度" tabindex="0" title="拖拽调整右栏宽度（双击恢复默认）"></div>
 
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
+      ${renderSessionAlertPanel(project, uiState)}
       ${renderGatePanel(project, activeGate, activeDraft, Boolean(uiState.isLoopback))}
       ${renderAgentsBlock(project, Boolean(uiState.isLoopback))}
       ${renderRemoteBlock(project)}
@@ -1151,6 +1403,81 @@ export function renderCockpit(container, project, uiState, callbacks) {
         rejectBtn.disabled = false;
       }
     });
+  }
+
+  // 绑定异常恢复卡（自动重试开关、手动唤醒原会话、换模型接力续跑）
+  const alertFbEl = container.querySelector('#sessionAlertFeedback');
+  const showAlertFb = (msg, type = 'ok') => {
+    if (!alertFbEl) return;
+    alertFbEl.textContent = msg;
+    alertFbEl.classList.remove('wb-hidden', 'is-error', 'is-warn');
+    if (type === 'error') alertFbEl.classList.add('is-error');
+    if (type === 'warn') alertFbEl.classList.add('is-warn');
+  };
+
+  const autoRetryToggle = container.querySelector('#autoRetryBusyToggle');
+  if (autoRetryToggle) {
+    autoRetryToggle.addEventListener('change', async () => {
+      const nextVal = Boolean(autoRetryToggle.checked);
+      autoRetryToggle.disabled = true;
+      try {
+        await apiUpdateRecoverySettings({ autoRetryBusy: nextVal });
+        if (uiState.bootstrap) {
+          uiState.bootstrap.recoverySettings = { autoRetryBusy: nextVal, maxAutoRetries: 2 };
+        }
+        showToast(nextVal ? '已开启服务繁忙自动退避重试' : '已关闭自动重试，异常将直接提醒', 'ok');
+        callbacks.onRefresh();
+      } catch (err) {
+        autoRetryToggle.checked = !nextVal;
+        showAlertFb(`更新自动重试偏好失败：${err.message}`, 'error');
+      } finally {
+        autoRetryToggle.disabled = false;
+      }
+    });
+  }
+
+  const retryPromptInp = container.querySelector('#sessionRetryPrompt');
+  if (retryPromptInp) {
+    retryPromptInp.addEventListener('input', () => {
+      retryPromptDrafts.set(project.slug, retryPromptInp.value);
+    });
+  }
+  const retryBtn = container.querySelector('#sessionRetryBtn');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', async () => {
+      const promptText = retryPromptInp?.value?.trim() || '继续';
+      retryBtn.disabled = true;
+      try {
+        await apiRetrySession(project.slug, promptText);
+        retryPromptDrafts.delete(project.slug);
+        showAlertFb('已发送唤醒指令至原主控会话', 'ok');
+        showToast('已唤醒原会话', 'ok');
+        callbacks.onRefresh();
+      } catch (err) {
+        showAlertFb(`唤醒失败：${err.message}`, 'error');
+        showToast(`唤醒失败：${err.message}`, 'error');
+      } finally {
+        retryBtn.disabled = false;
+      }
+    });
+  }
+
+  bindSwitchModelForm(container, 'alert', project, uiState, callbacks, showAlertFb);
+  bindSwitchModelForm(container, 'msg', project, uiState, callbacks, null);
+  const msgSwitchDetails = container.querySelector('#msgSwitchDetails');
+  if (msgSwitchDetails) {
+    msgSwitchDetails.addEventListener('toggle', () => callbacks.onMsgSwitchToggle?.(msgSwitchDetails.open));
+  }
+  if (restoreInputFocusId) {
+    const el = container.querySelector(`#${restoreInputFocusId.id}`);
+    if (el) {
+      el.focus();
+      try {
+        el.setSelectionRange(restoreInputFocusId.start, restoreInputFocusId.end);
+      } catch {
+        // 忽略不支持光标恢复的环境异常
+      }
+    }
   }
 
   // 绑定手动刷新远端探针

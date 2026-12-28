@@ -201,6 +201,63 @@ function mediaUrl(rootKey, relPath) {
   return `/api/media?root=${encodeURIComponent(rootKey)}&path=${encodeURIComponent(relPath.replace(/\\/g, "/"))}`;
 }
 
+function docUrl(rootKey, relPath) {
+  return `/api/doc?root=${encodeURIComponent(rootKey)}&path=${encodeURIComponent(relPath.replace(/\\/g, "/"))}`;
+}
+
+const KEY_PROCESS_DOC_RE = /(口播正文|口播稿|分镜规划|创作策划|资料笔记|审核记录|发布稿|DECISIONS|HANDOFF)/i;
+const FORBIDDEN_DOC_RE = /(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|\.key$|\.pem$)/i;
+
+// 只读扫描项目过程文稿与审核报告（跳过内部派单提示词 _orca_spec_*.md 与敏感文件名）
+function collectProcessDocs(mainDir, slug, archivalDir) {
+  const docs = [];
+  const seen = new Set();
+
+  function scanFolder(baseDir, rootKey, subDir) {
+    const baseReal = realpathSafe(baseDir);
+    const targetDir = subDir ? path.join(baseDir, subDir) : baseDir;
+    for (const entry of safeReaddir(targetDir)) {
+      if (!entry.isFile()) continue;
+      if (entry.name.startsWith(".")) continue;
+      if (!/\.md$/i.test(entry.name)) continue;
+      if (/^_orca_spec_.*\.md$/i.test(entry.name)) continue;
+      if (FORBIDDEN_DOC_RE.test(entry.name)) continue;
+      const relPath = subDir ? path.posix.join(subDir, entry.name) : entry.name;
+      const dedupeKey = `${rootKey}:${relPath}`;
+      if (seen.has(dedupeKey)) continue;
+      const fullPath = path.join(baseDir, relPath);
+      const real = realpathSafe(fullPath);
+      if (!real.startsWith(baseReal + path.sep)) continue;
+      const st = safeStat(fullPath);
+      if (!st || !st.isFile()) continue;
+      seen.add(dedupeKey);
+      docs.push({
+        name: entry.name,
+        relPath,
+        root: rootKey,
+        sizeBytes: st.size,
+        updatedAt: st.mtime.toISOString(),
+        docUrl: docUrl(rootKey, relPath),
+      });
+    }
+  }
+
+  scanFolder(mainDir, slug, "");
+  scanFolder(mainDir, slug, "research");
+  scanFolder(mainDir, slug, "reviews");
+  if (archivalDir && fs.existsSync(archivalDir)) {
+    scanFolder(archivalDir, `${slug}-archival`, "");
+  }
+
+  docs.sort((a, b) => {
+    const pa = KEY_PROCESS_DOC_RE.test(a.name) ? 0 : 1;
+    const pb = KEY_PROCESS_DOC_RE.test(b.name) ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    return String(b.updatedAt).localeCompare(String(a.updatedAt));
+  });
+  return docs;
+}
+
 function loadDefaultTemplates() {
   const agentsRoot = process.env.WORKBENCH_AGENTS_ROOT || path.join(homedir(), ".agents");
   const parsed = safeReadJson(path.join(agentsRoot, "references/video-production/templates/design-tokens.json"));
@@ -1130,6 +1187,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
   const hasMasterVideo = main.status === "ready";
   const archivalPhotos = collectArchivalPhotos(mainDir, slug);
   if (archivalDir) archivalPhotos.push(...collectArchivalPhotos(archivalDir, slug + "-archival"));
+  const processDocs = collectProcessDocs(mainDir, slug, archivalDir);
   const dirs = archivalDir ? [mainDir, archivalDir] : [mainDir];
   const decisionsText = decisionLines.flat();
   const latest = (pattern) => decisionsText.findLast((line) => pattern.test(line) && /草稿|draft/i.test(line)) || "";
@@ -1311,6 +1369,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
       xhsArchival,
       youtubeDrafts,
       archivalPhotos,
+      processDocs,
       wechatSticker,
       minitool: minitoolInfo,
       coversAndCopy,
@@ -1362,6 +1421,7 @@ function buildStandaloneMinitoolDetail(slug, tool, templates, db) {
     cabinets: {
       videos: [],
       archivalPhotos: [],
+      processDocs: [],
       wechatSticker: { lines: [], pureCopyText: "", draftStatus: "pending", images: [] },
       minitool: minitoolInfo,
       coversAndCopy: { titles: { cover: null, channels: null, xhs: null }, covers: [], rawCovers: [], publishMarkdown: "", drafts: { channels: "pending", xhs: "pending" } },

@@ -1479,3 +1479,363 @@ pre, code, kbd, samp {
   color: var(--wb-ink);
   user-select: all;
 }
+
+/* 可点击文稿链接、关联产物清单与本机打开动作 */
+.wb-doc-link {
+  color: var(--wb-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--wb-line-strong);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  transition: color 160ms var(--wb-ease), text-decoration-color 160ms var(--wb-ease);
+}
+
+.wb-doc-link:hover,
+.wb-doc-link:focus-visible {
+  color: var(--wb-amber);
+  text-decoration-color: var(--wb-amber);
+  outline: none;
+}
+
+.wb-inline-action {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--wb-amber);
+  font-family: var(--wb-sans);
+  font-size: var(--wb-t-sm);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 160ms var(--wb-ease), color 160ms var(--wb-ease);
+}
+
+.wb-inline-action:hover:not(:disabled),
+.wb-inline-action:focus-visible {
+  color: var(--wb-ink);
+  text-decoration: underline;
+  outline: none;
+}
+
+.wb-inline-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wb-btn-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.wb-artifact-block {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--wb-line);
+}
+
+.wb-artifact-list {
+  list-style: none;
+  margin: 6px 0 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-artifact-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--wb-line);
+  font-size: var(--wb-t-sm);
+}
+
+.wb-artifact-item:last-child {
+  border-bottom: none;
+}
+
+.wb-artifact-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.wb-artifact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.wb-agent-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+}
+
+.wb-agent-doc-name {
+  color: var(--wb-muted);
+  font-size: var(--wb-t-sm);
+}
+
+/* 独立文稿排版阅读页（Warm Paper Studio 宣纸阅读体验） */
+.wb-doc-body {
+  min-height: 100dvh;
+  background: var(--wb-stage);
+  color: var(--wb-ink);
+}
+
+.wb-doc-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  background: var(--wb-surface);
+  border-bottom: 1px solid var(--wb-line);
+}
+
+.wb-doc-toolbar-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.wb-doc-brand {
+  font-family: var(--wb-serif);
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--wb-ink);
+  white-space: nowrap;
+}
+
+.wb-doc-crumb {
+  font-size: var(--wb-t-sm);
+  color: var(--wb-muted);
+  overflow-wrap: anywhere;
+}
+
+.wb-doc-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wb-doc-open-btn {
+  width: auto;
+  font-size: var(--wb-t-sm);
+  padding: 7px 14px;
+}
+
+.wb-doc-paper {
+  max-width: 920px;
+  margin: 24px auto 48px auto;
+  padding: 36px 40px;
+  background: var(--wb-surface);
+  border: 1px solid var(--wb-line);
+  border-radius: 6px;
+}
+
+.wb-doc-article {
+  font-family: var(--wb-sans);
+  font-size: 17px;
+  line-height: 1.75;
+  color: var(--wb-ink);
+  overflow-wrap: anywhere;
+}
+
+.wb-doc-h1,
+.wb-doc-h2,
+.wb-doc-h3,
+.wb-doc-h4,
+.wb-doc-h5,
+.wb-doc-h6 {
+  font-family: var(--wb-serif);
+  color: var(--wb-ink);
+  line-height: 1.35;
+  margin: 1.5em 0 0.6em 0;
+}
+
+.wb-doc-h1 {
+  font-size: 28px;
+  margin-top: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--wb-line);
+}
+
+.wb-doc-h2 {
+  font-size: 23px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--wb-line);
+}
+
+.wb-doc-h3 { font-size: 20px; }
+.wb-doc-h4 { font-size: 18px; }
+.wb-doc-h5,
+.wb-doc-h6 { font-size: 17px; }
+
+.wb-doc-p {
+  margin: 0 0 1em 0;
+}
+
+.wb-doc-blockquote {
+  margin: 1em 0;
+  padding: 10px 16px;
+  background: var(--wb-stage);
+  border-left: 3px solid var(--wb-amber);
+  color: var(--wb-ink);
+}
+
+.wb-doc-blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.wb-doc-list {
+  margin: 0 0 1em 0;
+  padding-left: 24px;
+}
+
+.wb-doc-list li {
+  margin: 0.3em 0;
+}
+
+.wb-doc-task {
+  list-style: none;
+  margin-left: -20px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.wb-doc-task input {
+  margin-top: 6px;
+  accent-color: var(--wb-amber);
+}
+
+.wb-doc-hr {
+  border: none;
+  border-top: 1px solid var(--wb-line);
+  margin: 1.8em 0;
+}
+
+.wb-doc-inline-code {
+  padding: 1px 6px;
+  background: var(--wb-elev);
+  border: 1px solid var(--wb-line);
+  border-radius: 4px;
+  font-size: 15px;
+}
+
+.wb-doc-code {
+  margin: 1em 0;
+  padding: 14px 16px;
+  background: var(--wb-stage);
+  border: 1px solid var(--wb-line);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 15px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.wb-doc-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1.2em 0;
+  border: 1px solid var(--wb-line);
+  border-radius: 4px;
+}
+
+.wb-doc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.wb-doc-table th,
+.wb-doc-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--wb-line);
+  border-right: 1px solid var(--wb-line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.wb-doc-table th:last-child,
+.wb-doc-table td:last-child {
+  border-right: none;
+}
+
+.wb-doc-table tr:last-child td {
+  border-bottom: none;
+}
+
+.wb-doc-table th {
+  background: var(--wb-elev);
+  color: var(--wb-ink);
+  font-weight: 600;
+}
+
+.wb-doc-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 12px 0;
+  border: 1px solid var(--wb-line-strong);
+  background: var(--wb-stage);
+}
+
+.wb-doc-blocked-media {
+  color: var(--wb-muted);
+  font-size: 15px;
+}
+
+.wb-doc-ext-link {
+  color: var(--wb-cyan);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+.wb-doc-raw {
+  margin: 0;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--wb-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .wb-doc-toolbar {
+    padding: 10px 14px;
+  }
+  .wb-doc-paper {
+    margin: 12px 10px 32px 10px;
+    padding: 20px 16px;
+  }
+  .wb-doc-h1 {
+    font-size: 24px;
+  }
+  .wb-doc-h2 {
+    font-size: 20px;
+  }
+}

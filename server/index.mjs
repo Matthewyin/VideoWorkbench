@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -8,6 +8,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { matrixDefaults } from "../web/matrix.mjs";
 import { openWorkbenchDb } from "./db.mjs";
+import {
+  DOC_ALLOWED_EXT_RE,
+  DOC_MAX_BYTES,
+  MARKDOWN_EXT_RE,
+  OPEN_LOCAL_ALLOWED_EXT_RE,
+  renderDocPageHtml,
+} from "./doc-viewer.mjs";
 import { createGateSigner } from "./gate-signer.mjs";
 import {
   buildLanEndpoints,
@@ -49,7 +56,7 @@ const MIME_TYPES = {
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",
   ".srt": "text/plain; charset=utf-8",
-  ".md": "text/markdown; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".wasm": "application/wasm",
 };
@@ -293,6 +300,7 @@ export function createWorkbenchServer({
   host = process.env.HOST || "127.0.0.1",
   port = Number(process.env.PORT || 18420),
   orcaBin = process.env.WORKBENCH_ORCA_BIN || process.env.ORCA_CLI_COMMAND || "orca",
+  openBin = process.env.WORKBENCH_OPEN_BIN || (process.platform === "darwin" ? "open" : "xdg-open"),
   allowLan = false,
 } = {}) {
   if (!isValidListenHost(host)) {
@@ -440,6 +448,36 @@ export function createWorkbenchServer({
     return false;
   }
 
+  function resolveAuthorizedTarget(rootKey, relPath, scanned) {
+    if (!rootKey || !relPath) return { ok: false, status: 400, error: "missing_params" };
+    if (isPathForbidden(relPath)) return { ok: false, status: 403, error: "forbidden_path" };
+
+    const baseDir = resolveRootForMedia(rootKey, scanned);
+    if (!baseDir) return { ok: false, status: 404, error: "root_not_found" };
+
+    const candidate = path.resolve(baseDir, relPath);
+    if (!fs.existsSync(candidate)) return { ok: false, status: 404, error: "file_not_found" };
+    const baseReal = fs.realpathSync(baseDir);
+    const targetReal = fs.realpathSync(candidate);
+
+    if (!isSubPath(baseReal, targetReal) || !isContainedInWatchedRoots(targetReal, scanned)) {
+      return { ok: false, status: 403, error: "path_outside_whitelist" };
+    }
+    if (isPathForbidden(path.basename(targetReal)) || isPathForbidden(path.relative(baseReal, targetReal))) {
+      return { ok: false, status: 403, error: "forbidden_sensitive_file" };
+    }
+    return { ok: true, baseDir, baseReal, targetReal };
+  }
+
+  function runOpenLocal(targetReal) {
+    return new Promise((resolve, reject) => {
+      execFile(openBin, [targetReal], { timeout: 8000 }, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
   function getEffectiveListenPort() {
     const addr = server.address();
     return typeof addr === "object" && addr ? addr.port : port;
@@ -565,8 +603,17 @@ export function createWorkbenchServer({
         );
       }
 
-      // 未登录外部请求一律拦截其余全部 /api/* 路由
+      // 未登录外部请求一律拦截其余全部 /api/* 路由；浏览器新标签页直开 /api/doc 时跳转登录页
       if (pathname.startsWith("/api/") && !lanAuth.isRequestAuthenticated(req, { lanEnabled })) {
+        if (req.method === "GET" && pathname === "/api/doc" && String(req.headers.accept || "").includes("text/html")) {
+          res.writeHead(302, {
+            location: "/",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          });
+          res.end();
+          return;
+        }
         return sendJson(res, 401, {
           ok: false,
           error: "auth_required",
@@ -574,12 +621,19 @@ export function createWorkbenchServer({
         });
       }
 
-      // 重置口令仅允许本机直连触发
+      // 重置口令与调起本机应用仅允许本机直连触发
       if (req.method === "POST" && pathname === "/api/lan-info/rotate" && !isDirectLoopbackRequest(req)) {
         return sendJson(res, 403, {
           ok: false,
           error: "loopback_only",
           message: "仅允许在本机浏览器重置访问口令",
+        });
+      }
+      if (req.method === "POST" && pathname === "/api/open-local" && !isDirectLoopbackRequest(req)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: "loopback_only",
+          message: "仅在本机浏览器访问时可调起本地应用",
         });
       }
 
@@ -631,6 +685,7 @@ export function createWorkbenchServer({
           externalVolumeMounted: scanned.externalVolumeMounted,
           pmWorkspace: orcaBridge.pmWorkspace,
           remote: remoteProbe.getDefaultRemoteSummary(),
+          isLoopback: isDirectLoopbackRequest(req),
           lanEnabled,
           lanReachable: !isLoopbackHost(host),
           counts,
@@ -1084,24 +1139,10 @@ export function createWorkbenchServer({
       if (req.method === "GET" && pathname === "/api/media") {
         const rootKey = reqUrl.searchParams.get("root") || "";
         const relPath = reqUrl.searchParams.get("path") || "";
-        if (!rootKey || !relPath) return sendJson(res, 400, { ok: false, error: "missing_params" });
-        if (isPathForbidden(relPath)) return sendJson(res, 403, { ok: false, error: "forbidden_path" });
-
         const scanned = refreshScan({ force: false });
-        const baseDir = resolveRootForMedia(rootKey, scanned);
-        if (!baseDir) return sendJson(res, 404, { ok: false, error: "root_not_found" });
-
-        const candidate = path.resolve(baseDir, relPath);
-        if (!fs.existsSync(candidate)) return sendJson(res, 404, { ok: false, error: "file_not_found" });
-        const baseReal = fs.realpathSync(baseDir);
-        const targetReal = fs.realpathSync(candidate);
-
-        if (!isSubPath(baseReal, targetReal) || !isContainedInWatchedRoots(targetReal, scanned)) {
-          return sendJson(res, 403, { ok: false, error: "path_outside_whitelist" });
-        }
-        if (isPathForbidden(path.basename(targetReal)) || isPathForbidden(path.relative(baseReal, targetReal))) {
-          return sendJson(res, 403, { ok: false, error: "forbidden_sensitive_file" });
-        }
+        const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned);
+        if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
+        const { baseReal, targetReal } = resolved;
         if (/\.html?$/i.test(targetReal)) {
           const headers = { "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; frame-ancestors 'self'" };
           if (path.basename(targetReal) !== "article.html") return streamFileWithRange(req, res, targetReal, headers);
@@ -1117,6 +1158,101 @@ export function createWorkbenchServer({
           return res.end(html);
         }
         return streamFileWithRange(req, res, targetReal);
+      }
+
+      // 10a-2. GET /api/doc?root=<slug>&path=<relPath>（零依赖排版阅读页）
+      if (req.method === "GET" && pathname === "/api/doc") {
+        const rootKey = reqUrl.searchParams.get("root") || "";
+        const relPath = reqUrl.searchParams.get("path") || "";
+        const scanned = refreshScan({ force: false });
+        const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned);
+        if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
+        const { targetReal } = resolved;
+
+        if (!DOC_ALLOWED_EXT_RE.test(targetReal)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: "doc_extension_forbidden",
+            message: "仅支持阅读 Markdown 与纯文本文稿",
+          });
+        }
+        let stat;
+        try {
+          stat = fs.statSync(targetReal);
+        } catch {
+          return sendJson(res, 404, { ok: false, error: "file_not_found" });
+        }
+        if (!stat.isFile()) {
+          return sendJson(res, 404, { ok: false, error: "file_not_found" });
+        }
+        if (stat.size > DOC_MAX_BYTES) {
+          return sendJson(res, 413, {
+            ok: false,
+            error: "doc_too_large",
+            message: "文稿超过 5 MiB 阅读上限，请用本地应用打开",
+          });
+        }
+
+        const content = fs.readFileSync(targetReal, "utf8");
+        const projKey = rootKey.endsWith("-archival") ? rootKey.slice(0, -"-archival".length) : rootKey;
+        const proj = scanned.detailsBySlug.get(rootKey) || scanned.detailsBySlug.get(projKey);
+        const filmTitle = proj?.title || projKey;
+        const cleanRel = path.relative(resolved.baseReal, targetReal).replace(/\\/g, "/");
+        const html = renderDocPageHtml({
+          root: rootKey,
+          relPath: cleanRel,
+          filmTitle,
+          content,
+          isLoopback: isDirectLoopbackRequest(req),
+          isMarkdown: MARKDOWN_EXT_RE.test(targetReal),
+          isPathForbidden,
+        });
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-disposition": "inline",
+          "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'",
+          "content-length": Buffer.byteLength(html),
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(html);
+        return;
+      }
+
+      // 10a-3. POST /api/open-local（仅本机回环调起默认应用打开安全文稿/媒体）
+      if (req.method === "POST" && pathname === "/api/open-local") {
+        const body = await readJsonBody(req);
+        const rootKey = String(body?.root || "").trim();
+        const relPath = String(body?.path || "").trim();
+        const scanned = refreshScan({ force: false });
+        const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned);
+        if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
+        const { targetReal } = resolved;
+
+        let stat;
+        try {
+          stat = fs.statSync(targetReal);
+        } catch {
+          return sendJson(res, 404, { ok: false, error: "file_not_found" });
+        }
+        if (!stat.isFile() || !OPEN_LOCAL_ALLOWED_EXT_RE.test(targetReal)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: "open_extension_forbidden",
+            message: "该文件类型不支持直接调起本地应用",
+          });
+        }
+        try {
+          await runOpenLocal(targetReal);
+          return sendJson(res, 200, { ok: true, opened: relPath });
+        } catch (err) {
+          logServerError(req, pathname, 500, rootKey, err.message || "open_local_failed");
+          return sendJson(res, 500, {
+            ok: false,
+            error: "open_local_failed",
+            message: "调起本机应用失败",
+          });
+        }
       }
 
       // 10b. GET /sandbox/:slug/*

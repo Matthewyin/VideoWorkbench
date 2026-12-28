@@ -1344,3 +1344,265 @@ test("局域网动态白名单、本机免密、口令/扫码 30 天免登、限
     fs.rmSync(tmp2, { recursive: true, force: true });
   }
 });
+
+test("文稿排版阅读页 /api/doc、本机应用打开 /api/open-local 与 processDocs 只读扫描", async (t) => {
+  const tmp = fixtureDir("wb-doc-viewer-");
+  const travelRoot = path.join(tmp, "travel");
+  const videoRoot = path.join(tmp, "video");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(videoRoot, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath } = createFakeOrcaStub(binDir);
+  const openLogFile = path.join(binDir, "open-calls.jsonl");
+  const fakeOpenPath = path.join(binDir, "fake-open.cjs");
+  fs.writeFileSync(
+    fakeOpenPath,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process.argv.slice(2) }) + "\\n");
+`,
+    { mode: 0o755 },
+  );
+
+  // 现代项目夹具：含多种 Markdown 语法、XSS 注入、相对图片、相对文稿、内部派单提示词与敏感文件
+  const siteDir = path.join(travelRoot, "projects", "sample-bell-tower");
+  fs.mkdirSync(path.join(siteDir, "research", "pd-previews"), { recursive: true });
+  fs.mkdirSync(path.join(siteDir, "reviews"), { recursive: true });
+  writeJson(path.join(siteDir, "render-manifest.json"), { schema: 1, profile: "scenic", chunks: [] });
+  writeJson(path.join(siteDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "sample-bell-tower",
+    title: "古钟楼测试片",
+    skill: "scenic-history-video",
+  });
+  const mdPath = path.join(siteDir, "口播正文-v1.md");
+  const richMd = [
+    "# 古钟楼口播正文",
+    "",
+    "<!-- 内部注释应当被剥离 -->",
+    "",
+    "这是一段包含 **加粗**、*斜体*、~~删除~~ 与 `行内代码` 的文字。",
+    "",
+    "| 镜号 | 画面 | 时长 |",
+    "| --- | :---: | ---: |",
+    "| C01 | 钟楼全景 | 12s |",
+    "",
+    "> 引用资料来自档案记载",
+    "",
+    "- [x] 完成考据",
+    "- [ ] 完成配音",
+    "",
+    "```html",
+    "<!-- 代码块里的注释应转义保留 -->",
+    "<script>console.log('escaped')</script>",
+    "```",
+    "",
+    "![细节预览](research/pd-previews/C09-detail.jpg)",
+    "[资料笔记](research/资料笔记.md)",
+    "[外部参考](https://example.org/doc)",
+    "[危险链接](javascript:alert(1))",
+    "",
+    "<script>alert(1)</script>",
+    "<img src=x onerror=alert(2)>",
+    "",
+    "---",
+  ].join("\n");
+  fs.writeFileSync(mdPath, richMd, "utf8");
+  fs.writeFileSync(path.join(siteDir, "plain-note.txt"), "第一行\n<script>alert(9)</script>", "utf8");
+  fs.writeFileSync(path.join(siteDir, "research", "资料笔记.md"), "# 资料笔记\n内容", "utf8");
+  fs.writeFileSync(path.join(siteDir, "research", "pd-previews", "C09-detail.jpg"), Buffer.from("fake-jpg"));
+  fs.writeFileSync(path.join(siteDir, "reviews", "审核记录-资料阶段.md"), "# 审核记录\n通过", "utf8");
+  fs.writeFileSync(path.join(siteDir, "_orca_spec_step1.md"), "internal prompt", "utf8");
+  fs.writeFileSync(path.join(siteDir, "secret-notes.md"), "sensitive", "utf8");
+  fs.writeFileSync(path.join(siteDir, ".env"), "SECRET=1", "utf8");
+  fs.writeFileSync(path.join(siteDir, "微信回执.json"), JSON.stringify({ draft_id: "d1" }), "utf8");
+  fs.writeFileSync(path.join(siteDir, "run.sh"), "#!/bin/sh\necho hi", "utf8");
+  fs.writeFileSync(path.join(siteDir, "tool.mjs"), "export default 1;", "utf8");
+  fs.mkdirSync(path.join(siteDir, "fake.app"), { recursive: true });
+  fs.writeFileSync(path.join(siteDir, "big.md"), "a".repeat(5 * 1024 * 1024 + 10), "utf8");
+
+  // 关联 -archival 目录
+  const archivalDir = path.join(travelRoot, "projects", "sample-bell-tower-archival");
+  fs.mkdirSync(archivalDir, { recursive: true });
+  writeJson(path.join(archivalDir, "archival.json"), { city: "测试", shots: [] });
+  fs.writeFileSync(path.join(archivalDir, "选片清单.md"), "# 选片\n列表", "utf8");
+
+  // 历史旧片只读校验夹具
+  const legacyDir = path.join(videoRoot, "old-yucong");
+  fs.mkdirSync(path.join(legacyDir, "output"), { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, "output", "yucong-v1.mp4"), Buffer.from("legacy-video"));
+  fs.writeFileSync(path.join(legacyDir, "发布稿.md"), "# 旧片发布稿", "utf8");
+  const legacyBefore = snapshotDirTree(legacyDir);
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevCode = process.env.WORKBENCH_ACCESS_CODE;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([
+    { path: travelRoot, kind: "travel", external: true },
+    { path: videoRoot, kind: "video", external: false },
+  ]);
+  delete process.env.WORKBENCH_ACCESS_CODE;
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    openBin: fakeOpenPath,
+    allowLan: true,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevCode === undefined) delete process.env.WORKBENCH_ACCESS_CODE;
+    else process.env.WORKBENCH_ACCESS_CODE = prevCode;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. /api/doc 排版渲染、表格、代码块、相对图片/文稿重写与 XSS 防护
+  const docUrl = `${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent("口播正文-v1.md")}`;
+  const docRes = await httpGet(docUrl);
+  assert.equal(docRes.status, 200);
+  assert.equal(docRes.headers["content-type"], "text/html; charset=utf-8");
+  assert.equal(docRes.headers["content-disposition"], "inline");
+  assert.match(docRes.headers["content-security-policy"], /script-src 'self'/);
+  assert.doesNotMatch(docRes.headers["content-security-policy"], /script-src[^;]*'unsafe-inline'/);
+  const html = docRes.body.toString("utf8");
+  assert.match(html, /data-loopback="1"/);
+  assert.match(html, /id="docOpenLocalBtn"/);
+  assert.match(html, /<table class="wb-doc-table">/);
+  assert.match(html, /style="text-align:center"/);
+  assert.match(html, /style="text-align:right"/);
+  assert.match(html, /<pre class="wb-doc-code"><code class="language-html">/);
+  assert.match(html, /<blockquote class="wb-doc-blockquote">/);
+  assert.match(html, /type="checkbox" disabled checked/);
+  assert.match(html, /src="\/api\/media\?root=sample-bell-tower&amp;path=research%2Fpd-previews%2FC09-detail\.jpg"/);
+  assert.match(html, /href="\/api\/doc\?root=sample-bell-tower&amp;path=research%2F%E8%B5%84%E6%96%99%E7%AC%94%E8%AE%B0\.md"/);
+  assert.match(html, /href="https:\/\/example\.org\/doc" target="_blank" rel="noopener noreferrer"/);
+  assert.equal(html.includes("<script>alert(1)</script>"), false);
+  assert.equal(html.includes("<img src=x onerror=alert(2)>"), false);
+  assert.equal(html.includes("href=\"javascript:"), false);
+  const renderedMatch = html.match(/<article id="docRenderedView"[^>]*>([\s\S]*?)<\/article>/);
+  assert.ok(renderedMatch);
+  const renderedPart = renderedMatch[1];
+  assert.equal(renderedPart.includes("内部注释应当被剥离"), false);
+  assert.ok(renderedPart.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(renderedPart.includes("&lt;img src=x onerror=alert(2)&gt;"));
+  assert.ok(renderedPart.includes("&lt;!-- 代码块里的注释应转义保留 --&gt;"));
+  const rawMatch = html.match(/<pre id="docRawSource"[^>]*>([\s\S]*?)<\/pre>/);
+  assert.ok(rawMatch);
+  assert.ok(rawMatch[1].includes("&lt;!-- 内部注释应当被剥离 --&gt;"));
+  // 确保阅读页无内联 script 标签，仅引用外部模块脚本
+  const scriptTags = html.match(/<script\b[^>]*>/gi) || [];
+  assert.deepEqual(scriptTags, ['<script type="module" src="/views/doc-page.mjs">']);
+
+  // 1b. 纯文本后缀直接展示 <pre id="docRawSource"> 并转义
+  const txtRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=plain-note.txt`);
+  assert.equal(txtRes.status, 200);
+  const txtHtml = txtRes.body.toString("utf8");
+  assert.equal(txtHtml.includes('id="docRenderedView"'), false);
+  assert.ok(txtHtml.includes("&lt;script&gt;alert(9)&lt;/script&gt;"));
+
+  // 1c. /api/media 对 .md 返回 text/plain 避免触发下载
+  const rawMdRes = await httpGet(`${baseUrl}/api/media?root=sample-bell-tower&path=${encodeURIComponent("口播正文-v1.md")}`);
+  assert.equal(rawMdRes.status, 200);
+  assert.equal(rawMdRes.headers["content-type"], "text/plain; charset=utf-8");
+
+  // 2. /api/doc 安全边界：越界、敏感文件、非文本后缀返回 403，超限返回 413
+  for (const badPath of ["../old-yucong/发布稿.md", ".env", "微信回执.json", "secret-notes.md", "research/pd-previews/C09-detail.jpg", "run.sh", "tool.mjs"]) {
+    const badRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent(badPath)}`);
+    assert.equal(badRes.status, 403, `expected 403 for ${badPath}, got ${badRes.status}`);
+  }
+  const bigRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=big.md`);
+  assert.equal(bigRes.status, 413);
+
+  // 3. 外部局域网未登录访问 /api/doc：API 请求 401，浏览器 Accept: text/html 返回 302 跳 /
+  const endpoints = buildLanEndpoints(addr.port);
+  const lanIpEp = endpoints.find((ep) => ep.kind === "ipv4" && !ep.linkLocal);
+  const lanHost = lanIpEp ? new URL(lanIpEp.url).host : `localhost:${addr.port}`;
+
+  const ext401 = await httpRequest(docUrl, { headers: { Host: lanHost } });
+  assert.equal(ext401.status, 401);
+  assert.equal(ext401.json.error, "auth_required");
+
+  const ext302 = await httpGet(docUrl, { Host: lanHost, Accept: "text/html,application/xhtml+xml" });
+  assert.equal(ext302.status, 302);
+  assert.equal(ext302.headers.location, "/");
+
+  // 外部登录后可读 /api/doc，但不显示「用本机应用打开」按钮
+  const lanInfo = (await httpRequest(`${baseUrl}/api/lan-info`)).json;
+  const qrUrl = new URL(lanInfo.qrLoginUrl);
+  const qrRes = await httpGet(`${baseUrl}${qrUrl.pathname}${qrUrl.search}`, { Host: lanHost });
+  const lanCookie = String(qrRes.headers["set-cookie"] || "").split(";")[0];
+
+  const extDocOk = await httpGet(docUrl, { Host: lanHost, Cookie: lanCookie });
+  assert.equal(extDocOk.status, 200);
+  const extDocHtml = extDocOk.body.toString("utf8");
+  assert.match(extDocHtml, /data-loopback="0"/);
+  assert.equal(extDocHtml.includes('id="docOpenLocalBtn"'), false);
+
+  // 4. POST /api/open-local 测试桩校验（严禁弹真实桌面窗口）
+  const localHeaders = { "x-workbench-csrf": app.csrfToken };
+  const extOpenBlocked = await httpRequest(`${baseUrl}/api/open-local`, {
+    method: "POST",
+    headers: { Host: lanHost, Cookie: lanCookie, "x-workbench-csrf": app.csrfToken },
+    json: { root: "sample-bell-tower", path: "口播正文-v1.md" },
+  });
+  assert.equal(extOpenBlocked.status, 403);
+  assert.equal(extOpenBlocked.json.error, "loopback_only");
+
+  const noCsrfOpen = await httpRequest(`${baseUrl}/api/open-local`, {
+    method: "POST",
+    json: { root: "sample-bell-tower", path: "口播正文-v1.md" },
+  });
+  assert.equal(noCsrfOpen.status, 403);
+  assert.equal(noCsrfOpen.json.error, "csrf_invalid");
+
+  for (const forbidden of ["run.sh", "tool.mjs", "fake.app", ".env", "微信回执.json", "../old-yucong/发布稿.md"]) {
+    const r = await httpRequest(`${baseUrl}/api/open-local`, {
+      method: "POST",
+      headers: localHeaders,
+      json: { root: "sample-bell-tower", path: forbidden },
+    });
+    assert.equal(r.status, 403, `expected 403 open-local for ${forbidden}, got ${r.status}`);
+  }
+  assert.equal(fs.existsSync(openLogFile), false, "fake open stub must not be called for blocked requests");
+
+  const openOk = await httpRequest(`${baseUrl}/api/open-local`, {
+    method: "POST",
+    headers: localHeaders,
+    json: { root: "sample-bell-tower", path: "口播正文-v1.md" },
+  });
+  assert.equal(openOk.status, 200);
+  assert.equal(openOk.json.opened, "口播正文-v1.md");
+  const openCalls = fs.readFileSync(openLogFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls[0][0], fs.realpathSync(mdPath));
+
+  // 5. bootstrap 返回 isLoopback 且 scanner 正确聚合 processDocs、排除内部派单提示词与敏感文档
+  const boot = await httpRequest(`${baseUrl}/api/bootstrap`);
+  assert.equal(boot.json.isLoopback, true);
+
+  const projDetail = (await httpRequest(`${baseUrl}/api/projects/sample-bell-tower?refresh=1`)).json.project;
+  const processDocs = projDetail.cabinets.processDocs;
+  assert.ok(Array.isArray(processDocs) && processDocs.length >= 4);
+  const docPaths = processDocs.map((d) => d.relPath);
+  assert.ok(docPaths.includes("口播正文-v1.md"));
+  assert.ok(docPaths.includes("research/资料笔记.md"));
+  assert.ok(docPaths.includes("reviews/审核记录-资料阶段.md"));
+  assert.ok(docPaths.includes("选片清单.md"));
+  assert.equal(docPaths.includes("_orca_spec_step1.md"), false);
+  assert.equal(docPaths.includes("secret-notes.md"), false);
+  assert.ok(processDocs.every((d) => d.docUrl.startsWith("/api/doc?root=")));
+  // 重点产出排在前面
+  assert.equal(processDocs[0].name === "口播正文-v1.md" || processDocs[0].name === "资料笔记.md" || processDocs[0].name === "审核记录-资料阶段.md", true);
+
+  // 6. 旧片目录仍保持 100% 零改动
+  assert.deepEqual(snapshotDirTree(legacyDir), legacyBefore);
+});

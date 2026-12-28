@@ -6,6 +6,8 @@ import {
   formatBytes,
   statusLabel,
   statusClass,
+  apiOpenLocal,
+  showToast,
 } from './api.mjs';
 
 export function collectionInfo(mt) {
@@ -69,15 +71,40 @@ function renderAssetList(items, cabinetKey) {
   `;
 }
 
-export function renderLightbox(container, project, callbacks) {
+function renderProcessDocsList(docs, isLoopback) {
+  if (!Array.isArray(docs) || docs.length === 0) {
+    return `<p class="wb-subtext">暂无过程文稿与审核报告</p>`;
+  }
+  return `
+    <ul class="wb-asset-list wb-video-list">
+      ${docs.map((doc) => `
+        <li class="wb-asset-row">
+          <div class="wb-asset-title">
+            <a class="wb-doc-link" href="${escapeHtml(doc.docUrl)}" target="_blank" rel="noopener">${escapeHtml(doc.name)}</a>
+          </div>
+          <div class="wb-subtext">${escapeHtml(doc.relPath)} · ${formatBytes(doc.sizeBytes)}</div>
+          <div class="wb-btn-row" style="margin-top:0;">
+            <a class="wb-btn-secondary wb-btn-link" href="${escapeHtml(doc.docUrl)}" target="_blank" rel="noopener">新标签页阅读</a>
+            ${isLoopback ? `<button type="button" class="wb-btn-secondary" data-open-local-root="${escapeHtml(doc.root)}" data-open-local-path="${escapeHtml(doc.relPath)}">本地应用打开</button>` : ''}
+            <button type="button" class="wb-btn-secondary" data-copy="${escapeHtml(doc.relPath)}" data-copy-label="文件路径">复制路径</button>
+          </div>
+        </li>
+      `).join('')}
+    </ul>
+  `;
+}
+
+export function renderLightbox(container, project, uiState, callbacks) {
   if (!project) {
     container.innerHTML = `<p class="wb-subtext">请先选择一部影片查看五轨材料灯箱。</p>`;
     return;
   }
 
+  const isLoopback = Boolean(uiState?.isLoopback);
   const cab = project.cabinets || {};
   const videos = Array.isArray(cab.videos) ? cab.videos : [];
   const archival = Array.isArray(cab.archivalPhotos) ? cab.archivalPhotos : [];
+  const processDocs = Array.isArray(cab.processDocs) ? cab.processDocs : [];
   const wechat = cab.wechatSticker || { lines: [], pureCopyText: '', draftStatus: '', images: [] };
   const mt = cab.minitool || { exists: false, status: 'disabled' };
   const cc = cab.coversAndCopy || { titles: {}, covers: [], rawCovers: [], publishMarkdown: '', drafts: {} };
@@ -139,6 +166,13 @@ export function renderLightbox(container, project, callbacks) {
         </div>
       </article>
     `,
+    `
+      <article class="wb-cell">
+        <h3 class="wb-h3">过程文稿与审核报告柜</h3>
+        <p class="wb-subtext">口播正文、分镜规划、考据笔记与独立盲审报告，共 ${processDocs.length} 份。</p>
+        ${renderProcessDocsList(processDocs, isLoopback)}
+      </article>
+    `,
   ];
 
   container.innerHTML = `
@@ -154,6 +188,22 @@ export function renderLightbox(container, project, callbacks) {
 
   container.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', () => copyText(btn.dataset.copy, btn.dataset.copyLabel || '内容'));
+  });
+
+  container.querySelectorAll('[data-open-local-root][data-open-local-path]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetRoot = btn.dataset.openLocalRoot;
+      const targetPath = btn.dataset.openLocalPath;
+      btn.disabled = true;
+      try {
+        await apiOpenLocal(targetRoot, targetPath);
+        showToast(`已在本地默认应用中打开 ${targetPath}`, 'ok');
+      } catch (err) {
+        showToast(`打开失败：${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   container.querySelectorAll('[data-open-lens]').forEach((btn) => {

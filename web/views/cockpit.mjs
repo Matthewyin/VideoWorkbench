@@ -9,6 +9,11 @@ import {
   apiSendMessage,
   apiProjectMessages,
   apiLaunchProject,
+  apiOpenLocal,
+  docUrlFor,
+  mediaUrlFor,
+  isDocPath,
+  isMediaPath,
   showToast,
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
@@ -107,7 +112,120 @@ function gateApproveLabel(kind, isCustom) {
   return '';
 }
 
-function renderGatePanel(project, gate, draft = null) {
+function isSafeRelDocPath(rawPath) {
+  const s = String(rawPath || '').replace(/\\/g, '/').trim();
+  if (!s || s.startsWith('/') || !isDocPath(s)) return false;
+  return !s.split('/').includes('..');
+}
+
+function normalizeGateArtifacts(project, gate) {
+  const rawList = Array.isArray(gate?.artifacts) ? gate.artifacts : [];
+  return rawList
+    .map((a) => {
+      if (typeof a === 'string') {
+        const clean = a.replace(/\\/g, '/').trim();
+        if (!clean) return null;
+        return { root: project.slug, relPath: clean, label: clean, url: '' };
+      }
+      if (!a || typeof a !== 'object') return null;
+      const relPath = String(a.relPath || a.path || '').replace(/\\/g, '/').trim();
+      const label = String(a.label || relPath || '').trim();
+      if (!label && !relPath) return null;
+      return {
+        root: a.root || project.slug,
+        relPath,
+        label: label || relPath,
+        url: a.url || '',
+      };
+    })
+    .filter(Boolean);
+}
+
+// 识别描述正文中的书名号文稿名，若能精确或唯一匹配关联产物则包裹为排版阅读链接
+function renderGateDescriptionHtml(description, artifacts) {
+  const raw = String(description || '确认后将通过 wb_sign.py 原子写入签名凭证并唤醒专属 Orca 会话继续推进。');
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return escapeHtml(raw);
+
+  const byRel = new Map();
+  const byBase = new Map();
+  for (const art of artifacts) {
+    if (!isSafeRelDocPath(art.relPath)) continue;
+    byRel.set(art.relPath, art);
+    const parts = art.relPath.split('/');
+    const base = parts[parts.length - 1];
+    if (!byBase.has(base)) byBase.set(base, []);
+    byBase.get(base).push(art);
+  }
+
+  const re = /《([^》\r\n]+\.(?:md|markdown|txt|srt|tsv|csv|log|sha256))》/gi;
+  let out = '';
+  let lastIdx = 0;
+  for (const match of raw.matchAll(re)) {
+    const start = match.index ?? 0;
+    out += escapeHtml(raw.slice(lastIdx, start));
+    const token = match[1].replace(/\\/g, '/').trim();
+    let hit = byRel.get(token) || null;
+    if (!hit) {
+      const baseMatches = byBase.get(token);
+      if (baseMatches && baseMatches.length === 1) hit = baseMatches[0];
+    }
+    if (hit) {
+      const href = docUrlFor(hit.root, hit.relPath);
+      out += `<a class="wb-doc-link" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(match[0])}</a>`;
+    } else {
+      out += escapeHtml(match[0]);
+    }
+    lastIdx = start + match[0].length;
+  }
+  out += escapeHtml(raw.slice(lastIdx));
+  return out;
+}
+
+function renderArtifactListHtml(artifacts, isLoopback) {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return '';
+  const rows = artifacts.map((art, idx) => {
+    const rel = art.relPath;
+    const isDoc = rel && isSafeRelDocPath(rel);
+    const isMedia = !isDoc && rel && isMediaPath(rel) && !rel.startsWith('/') && !rel.split('/').includes('..');
+    if (isDoc) {
+      const href = docUrlFor(art.root, rel);
+      return `
+        <li class="wb-artifact-item">
+          <a class="wb-doc-link wb-artifact-name" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(art.label)}</a>
+          <span class="wb-artifact-actions">
+            <a class="wb-inline-action" href="${escapeHtml(href)}" target="_blank" rel="noopener">新标签页</a>
+            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button>` : ''}
+          </span>
+        </li>
+      `;
+    }
+    if (isMedia) {
+      const mUrl = art.url || mediaUrlFor({ root: art.root, relPath: rel });
+      return `
+        <li class="wb-artifact-item">
+          <a class="wb-doc-link wb-artifact-name" href="${escapeHtml(mUrl)}" target="_blank" rel="noopener">${escapeHtml(art.label)}</a>
+          <span class="wb-artifact-actions">
+            <button type="button" class="wb-inline-action" data-preview-artifact-idx="${idx}">舞台检视</button>
+            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button>` : ''}
+          </span>
+        </li>
+      `;
+    }
+    return `
+      <li class="wb-artifact-item">
+        <span class="wb-artifact-name">${escapeHtml(art.label)}</span>
+      </li>
+    `;
+  }).join('');
+  return `
+    <div class="wb-artifact-block">
+      <div class="wb-subtext">关联产物（${artifacts.length}）</div>
+      <ul class="wb-artifact-list">${rows}</ul>
+    </div>
+  `;
+}
+
+function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   if (project?.readOnlyLegacy && !gate) {
     return `
       <div class="wb-right-section">
@@ -203,23 +321,15 @@ function renderGatePanel(project, gate, draft = null) {
   }
 
   const notePlaceholder = gateNotePlaceholder(gate.kind, isCustom);
-
-  const artifactsText = Array.isArray(gate.artifacts)
-    ? gate.artifacts
-      .slice(0, 3)
-      .map((a) => (typeof a === 'string' ? a : (a?.label || a?.relPath || a?.path || '')))
-      .filter(Boolean)
-      .join('、')
-    : '';
-  const artifactsLine = artifactsText
-    ? `<p class="wb-subtext" style="margin-top:6px;">关联产物：${escapeHtml(artifactsText)}</p>`
-    : '';
+  const artifacts = normalizeGateArtifacts(project, gate);
+  const descHtml = renderGateDescriptionHtml(gate.description, artifacts);
+  const artifactsHtml = renderArtifactListHtml(artifacts, isLoopback);
 
   return `
     <div class="wb-right-section">
       <h2 class="wb-h2">${escapeHtml(gate.title || `待拍板：${gate.scope}`)}</h2>
-      <p class="wb-subtext">${escapeHtml(gate.description || '确认后将通过 wb_sign.py 原子写入签名凭证并唤醒专属 Orca 会话继续推进。')}</p>
-      ${artifactsLine}
+      <p class="wb-subtext">${descHtml}</p>
+      ${artifactsHtml}
       ${customControls}
       <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}">${escapeHtml(draft?.note || '')}</textarea>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
@@ -279,7 +389,7 @@ function renderBudgetBlock(project) {
   `;
 }
 
-function renderAgentsBlock(project) {
+function renderAgentsBlock(project, isLoopback = false) {
   const agents = Array.isArray(project?.agents) ? project.agents : [];
   if (agents.length === 0) {
     return `
@@ -315,9 +425,25 @@ function renderAgentsBlock(project) {
   const rows = agents.map((a) => {
     const roleText = a.label || a.reelRole || a.role || '成员';
     const isHit = collisions.has(a);
+    const docRefs = [
+      { label: '报告', path: a.reportPath },
+      { label: '审核', path: a.reviewPath },
+    ].filter((d) => isSafeRelDocPath(d.path));
+    const docLinksHtml = docRefs.length > 0
+      ? docRefs.map((d) => {
+        const href = docUrlFor(project.slug, d.path);
+        return `
+          <div class="wb-agent-links">
+            <span class="wb-agent-doc-name">${escapeHtml(d.label)}：</span>
+            <a class="wb-inline-action" href="${escapeHtml(href)}" target="_blank" rel="noopener">新标签页</a>
+            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(project.slug)}" data-open-local-path="${escapeHtml(d.path)}">本地</button>` : ''}
+          </div>
+        `;
+      }).join('')
+      : '';
     return `
       <tr class="${isHit ? 'is-violation' : ''}">
-        <td>${escapeHtml(roleText)}</td>
+        <td>${escapeHtml(roleText)}${docLinksHtml}</td>
         <td>${escapeHtml(a.model || a.agent || '未定')}</td>
         <td class="${isHit ? 'wb-bad' : ''}">${escapeHtml(a.providerFamily || 'other')}</td>
         <td class="${statusClass(a.verdict || a.state)}">${escapeHtml(a.verdict || statusLabel(a.state || 'pending'))}</td>
@@ -512,8 +638,8 @@ export function renderCockpit(container, project, uiState, callbacks) {
     <div class="wb-pane-stage" id="inspectorMount"></div>
 
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
-      ${renderGatePanel(project, activeGate, activeDraft)}
-      ${renderAgentsBlock(project)}
+      ${renderGatePanel(project, activeGate, activeDraft, Boolean(uiState.isLoopback))}
+      ${renderAgentsBlock(project, Boolean(uiState.isLoopback))}
       ${renderRemoteBlock(project)}
       ${renderBudgetBlock(project)}
       ${renderMessagesBlock(project, uiState)}
@@ -558,6 +684,39 @@ export function renderCockpit(container, project, uiState, callbacks) {
         callbacks.onRefresh();
       } catch (err) {
         showToast(`单补失败：${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // 绑定门禁产物「舞台检视」与全局「本地应用」按钮
+  const gateArtifacts = activeGate ? normalizeGateArtifacts(project, activeGate) : [];
+  container.querySelectorAll('[data-preview-artifact-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const art = gateArtifacts[Number(btn.dataset.previewArtifactIdx)];
+      if (!art) return;
+      const mUrl = art.url || mediaUrlFor({ root: art.root, relPath: art.relPath });
+      callbacks.onPreviewMedia({
+        root: art.root,
+        relPath: art.relPath,
+        name: art.label,
+        label: art.label,
+        url: mUrl,
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-open-local-root][data-open-local-path]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetRoot = btn.dataset.openLocalRoot;
+      const targetPath = btn.dataset.openLocalPath;
+      btn.disabled = true;
+      try {
+        await apiOpenLocal(targetRoot, targetPath);
+        showToast(`已在本地默认应用中打开 ${targetPath}`, 'ok');
+      } catch (err) {
+        showToast(`打开失败：${err.message}`, 'error');
       } finally {
         btn.disabled = false;
       }

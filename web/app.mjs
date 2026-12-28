@@ -28,6 +28,7 @@ const state = {
   activeSlug: '',
   activeDetail: null,
   mode: 'cockpit',
+  isLoopback: false,
   externalVolumeMounted: true,
   activeStepId: '',
   activeLens: '',
@@ -388,7 +389,7 @@ function renderActiveView() {
   if (state.mode === 'cockpit') {
     renderCockpit(cockpitEl, state.activeDetail, state, callbacks);
   } else if (state.mode === 'lightbox') {
-    renderLightbox(lightboxEl, state.activeDetail, callbacks);
+    renderLightbox(lightboxEl, state.activeDetail, state, callbacks);
   } else {
     renderSlate(slateEl, state, callbacks);
   }
@@ -440,6 +441,7 @@ async function refreshAll(refresh = false) {
   try {
     const [boot, projRes] = await Promise.all([apiBootstrap(), apiProjects(refresh)]);
     state.bootstrap = boot;
+    if (typeof boot.isLoopback === 'boolean') state.isLoopback = boot.isLoopback;
     state.externalVolumeMounted = projRes.externalVolumeMounted ?? boot.externalVolumeMounted ?? true;
     state.projects = Array.isArray(projRes.projects) ? projRes.projects : [];
     if (!state.activeSlug || !state.projects.some((p) => p.slug === state.activeSlug)) {
@@ -610,6 +612,7 @@ async function init() {
 
   try {
     const auth = await apiAuthStatus();
+    state.isLoopback = Boolean(auth.isLoopback);
     if (!auth.authenticated) {
       showAuthGate({ expiredQr });
       return;

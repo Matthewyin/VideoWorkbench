@@ -84,7 +84,6 @@ function renderProcessDocsList(docs, isLoopback) {
           </div>
           <div class="wb-subtext">${escapeHtml(doc.relPath)} · ${formatBytes(doc.sizeBytes)}</div>
           <div class="wb-btn-row" style="margin-top:0;">
-            <a class="wb-btn-secondary wb-btn-link" href="${escapeHtml(doc.docUrl)}" target="_blank" rel="noopener">新标签页阅读</a>
             ${isLoopback ? `<button type="button" class="wb-btn-secondary" data-open-local-root="${escapeHtml(doc.root)}" data-open-local-path="${escapeHtml(doc.relPath)}">本地应用打开</button>` : ''}
             <button type="button" class="wb-btn-secondary" data-copy="${escapeHtml(doc.relPath)}" data-copy-label="文件路径">复制路径</button>
           </div>

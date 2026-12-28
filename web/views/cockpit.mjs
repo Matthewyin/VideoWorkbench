@@ -18,8 +18,9 @@ import {
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
 
-// 暂存各门禁正在编辑的意见与选项草稿，防止 SSE 重绘冲刷用户输入
+// 暂存各门禁正在编辑的意见与选项草稿，以及专属会话输入框草稿，防止 SSE 重绘冲刷用户输入
 const gateDrafts = new Map();
+const directMsgDrafts = new Map();
 
 function buildSteps(project) {
   if (Array.isArray(project?.steps) && project.steps.length > 0) {
@@ -199,10 +200,7 @@ function renderArtifactListHtml(artifacts, isLoopback) {
       return `
         <li class="wb-artifact-item">
           <a class="wb-doc-link wb-artifact-name" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(art.label)}</a>
-          <span class="wb-artifact-actions">
-            <a class="wb-inline-action" href="${escapeHtml(href)}" target="_blank" rel="noopener">新标签页</a>
-            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button>` : ''}
-          </span>
+          ${isLoopback ? `<span class="wb-artifact-actions"><button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button></span>` : ''}
         </li>
       `;
     }
@@ -441,11 +439,12 @@ function renderAgentsBlock(project, isLoopback = false) {
     const docLinksHtml = docRefs.length > 0
       ? docRefs.map((d) => {
         const href = docUrlFor(project.slug, d.path);
+        const fileName = String(d.path).split('/').pop() || d.label;
         return `
           <div class="wb-agent-links">
             <span class="wb-agent-doc-name">${escapeHtml(d.label)}：</span>
-            <a class="wb-inline-action" href="${escapeHtml(href)}" target="_blank" rel="noopener">新标签页</a>
-            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(project.slug)}" data-open-local-path="${escapeHtml(d.path)}">本地</button>` : ''}
+            <a class="wb-doc-link" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(fileName)}</a>
+            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(project.slug)}" data-open-local-path="${escapeHtml(d.path)}">本地应用</button>` : ''}
           </div>
         `;
       }).join('')
@@ -544,7 +543,7 @@ function renderMessagesBlock(project, uiState) {
             : `<p class="wb-subtext">暂无消息记录。${sessionId ? '可点击下方刷新或直接发消息干预。' : '在片库立项后将自动绑定独立会话。'}</p>`}
         </div>
         <div class="wb-btn-row" style="margin-top:6px;">
-          <input type="text" class="wb-input" id="directMsgInput" placeholder="直接向本片专属会话发消息..." style="font-size:var(--wb-t-sm);padding:7px 10px;">
+          <input type="text" class="wb-input" id="directMsgInput" data-slug="${escapeHtml(project.slug)}" value="${escapeHtml(directMsgDrafts.get(project.slug) || '')}" placeholder="直接向本片专属会话发消息..." style="font-size:var(--wb-t-sm);padding:7px 10px;">
         </div>
         <div class="wb-btn-row">
           <button type="button" class="wb-btn-secondary" id="sendDirectMsgBtn" ${sessionId ? '' : 'disabled'}>发送消息</button>
@@ -583,9 +582,17 @@ export function renderCockpit(container, project, uiState, callbacks) {
   const activeGate = findActiveGate(project, activeStep);
   const draftKey = activeGate ? `${project.slug}:${activeGate.gateId}` : '';
   const activeDraft = draftKey ? (gateDrafts.get(draftKey) || null) : null;
-  // 重绘前记录输入框焦点与选区，避免 SSE 刷新打断正在输入的打回意见
+  // 重绘前记录输入框草稿、焦点与选区，避免 SSE 刷新打断正在输入的打回意见或会话消息
   const prevActive = document.activeElement;
   const restoreNoteFocus = prevActive?.id === 'gateNote'
+    ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
+    : null;
+  const prevDirectInput = container.querySelector('#directMsgInput');
+  if (prevDirectInput?.dataset?.slug) {
+    if (prevDirectInput.value) directMsgDrafts.set(prevDirectInput.dataset.slug, prevDirectInput.value);
+    else directMsgDrafts.delete(prevDirectInput.dataset.slug);
+  }
+  const restoreDirectMsgFocus = prevActive?.id === 'directMsgInput' && prevDirectInput?.dataset?.slug === project.slug
     ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
 
@@ -905,6 +912,21 @@ export function renderCockpit(container, project, uiState, callbacks) {
       }
     });
   }
+  const directMsgInput = container.querySelector('#directMsgInput');
+  if (directMsgInput) {
+    directMsgInput.addEventListener('input', () => {
+      if (directMsgInput.value) directMsgDrafts.set(project.slug, directMsgInput.value);
+      else directMsgDrafts.delete(project.slug);
+    });
+    if (restoreDirectMsgFocus) {
+      directMsgInput.focus();
+      try {
+        directMsgInput.setSelectionRange(restoreDirectMsgFocus.start, restoreDirectMsgFocus.end);
+      } catch {
+        // 忽略不支持光标恢复的环境异常
+      }
+    }
+  }
   const sendMsgBtn = container.querySelector('#sendDirectMsgBtn');
   if (sendMsgBtn) {
     sendMsgBtn.addEventListener('click', async () => {
@@ -914,6 +936,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
       sendMsgBtn.disabled = true;
       try {
         await apiSendMessage(project.slug, txt);
+        directMsgDrafts.delete(project.slug);
         if (inp) inp.value = '';
         showToast('已发送至专属 Orca 会话', 'ok');
         const res = await apiProjectMessages(project.slug);

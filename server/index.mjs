@@ -302,6 +302,7 @@ export function createWorkbenchServer({
   orcaBin = process.env.WORKBENCH_ORCA_BIN || process.env.ORCA_CLI_COMMAND || "orca",
   openBin = process.env.WORKBENCH_OPEN_BIN || (process.platform === "darwin" ? "open" : "xdg-open"),
   allowLan = false,
+  statePollMs = 2500,
 } = {}) {
   if (!isValidListenHost(host)) {
     throw new Error(`Refusing to bind invalid host "${host}". Only loopback, 0.0.0.0, ::, or a local network interface address is allowed.`);
@@ -319,9 +320,12 @@ export function createWorkbenchServer({
   let lastScan = null;
   let lastScanAt = 0;
   let watchers = [];
+  const projectWatchers = new Map();
   const sseClients = new Set();
   let broadcastTimer = null;
   let runtimeTimer = null;
+  let stateWatchTimer = null;
+  let lastBroadcastFingerprint = "";
 
   function broadcastSse(eventName, payload) {
     const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -330,6 +334,79 @@ export function createWorkbenchServer({
         res.write(data);
       } catch {
         sseClients.delete(res);
+      }
+    }
+  }
+
+  function computeProjectsFingerprint(scanned) {
+    const items = [...scanned.detailsBySlug.values()]
+      .sort((a, b) => String(a.slug || "").localeCompare(String(b.slug || "")))
+      .map((p) => ({
+        slug: p.slug || "",
+        status: p.status || "",
+        currentStageLabel: p.currentStageLabel || "",
+        updatedAt: p.updatedAt || "",
+        pendingGates: (Array.isArray(p.pendingGates) ? p.pendingGates : []).map((g) => ({
+          gateId: g.gateId || "",
+          scope: g.scope || "",
+          kind: g.kind || "",
+          title: g.title || "",
+          signature: g.signature || "",
+          descLen: String(g.description || "").length,
+          artCount: Array.isArray(g.artifacts) ? g.artifacts.length : 0,
+        })),
+        lastRejectedAt: p.lastRejectedGate?.rejectedAt || "",
+        agentsCount: Array.isArray(p.agents) ? p.agents.length : 0,
+        agents: (Array.isArray(p.agents) ? p.agents : []).map((a) => ({
+          status: a.status || a.state || "",
+          verdict: a.verdict || "",
+          updatedAt: a.updatedAt || "",
+        })),
+        processDocsCount: Array.isArray(p.cabinets?.processDocs) ? p.cabinets.processDocs.length : 0,
+        videosCount: Array.isArray(p.cabinets?.videos) ? p.cabinets.videos.length : 0,
+      }));
+    return crypto.createHash("sha256").update(JSON.stringify(items)).digest("hex");
+  }
+
+  function syncProjectWatchers(scanned) {
+    const desired = new Set();
+    for (const p of scanned.detailsBySlug.values()) {
+      // 跳过历史旧片和离线缓存项目，严禁全盘递归监听海量素材库
+      if (p.readOnlyLegacy || p.cachedOffline) continue;
+      const mainDir = p.paths?.main;
+      if (!mainDir) continue;
+      for (const candidate of [mainDir, path.join(mainDir, ".workbench"), path.join(mainDir, "reviews")]) {
+        try {
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+            desired.add(fs.realpathSync(candidate));
+          }
+        } catch {
+          // 忽略外置盘瞬时移除或无权限目录
+        }
+      }
+    }
+
+    for (const [watchedDir, w] of projectWatchers) {
+      if (!desired.has(watchedDir)) {
+        try {
+          w.close();
+        } catch {
+          // 忽略关闭错误
+        }
+        projectWatchers.delete(watchedDir);
+      }
+    }
+
+    for (const dir of desired) {
+      if (projectWatchers.has(dir)) continue;
+      try {
+        const w = fs.watch(dir, { recursive: false }, () => {
+          scheduleRefreshBroadcast("project_fs_change");
+        });
+        w.on("error", () => {});
+        projectWatchers.set(dir, w);
+      } catch {
+        // 跳过不支持 watch 的目录
       }
     }
   }
@@ -349,6 +426,8 @@ export function createWorkbenchServer({
     broadcastTimer = setTimeout(() => {
       try {
         const scanned = refreshScan({ force: true });
+        syncProjectWatchers(scanned);
+        lastBroadcastFingerprint = computeProjectsFingerprint(scanned);
         broadcastSse("project_updated", {
           reason,
           externalVolumeMounted: scanned.externalVolumeMounted,
@@ -373,16 +452,53 @@ export function createWorkbenchServer({
     const roots = getConfiguredRoots(db);
     for (const r of roots) {
       if (!r.mounted) continue;
+      const watchTargets = [r.realPath];
+      const projectsSubdir = path.join(r.realPath, "projects");
       try {
-        const watcher = fs.watch(r.realPath, { recursive: false }, () => {
-          scheduleRefreshBroadcast("root_change");
-        });
-        watcher.on("error", () => {});
-        watchers.push(watcher);
+        if (fs.existsSync(projectsSubdir) && fs.statSync(projectsSubdir).isDirectory()) {
+          watchTargets.push(fs.realpathSync(projectsSubdir));
+        }
       } catch {
-        // 跳过不支持 watch 的目录
+        // 忽略探测异常
+      }
+      for (const target of watchTargets) {
+        try {
+          const watcher = fs.watch(target, { recursive: false }, () => {
+            scheduleRefreshBroadcast("root_change");
+          });
+          watcher.on("error", () => {});
+          watchers.push(watcher);
+        } catch {
+          // 跳过不支持 watch 的目录
+        }
       }
     }
+  }
+
+  function startStateWatchLoop() {
+    if (stateWatchTimer) return;
+    const interval = Number(statePollMs);
+    if (!Number.isFinite(interval) || interval <= 0) return;
+    stateWatchTimer = setInterval(() => {
+      if (sseClients.size === 0) return;
+      try {
+        const scanned = refreshScan({ force: true });
+        syncProjectWatchers(scanned);
+        const fp = computeProjectsFingerprint(scanned);
+        if (fp !== lastBroadcastFingerprint) {
+          lastBroadcastFingerprint = fp;
+          broadcastSse("project_updated", {
+            reason: "state_diff",
+            externalVolumeMounted: scanned.externalVolumeMounted,
+            count: scanned.projects.length,
+            at: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // 避免巡检异常影响常驻服务
+      }
+    }, interval);
+    stateWatchTimer.unref?.();
   }
 
   function startRuntimeLoop() {
@@ -1303,6 +1419,10 @@ export function createWorkbenchServer({
         });
         sseClients.add(res);
         const scanned = refreshScan({ force: false });
+        syncProjectWatchers(scanned);
+        if (!lastBroadcastFingerprint) {
+          lastBroadcastFingerprint = computeProjectsFingerprint(scanned);
+        }
         res.write(
           `event: snapshot\ndata: ${JSON.stringify({
             externalVolumeMounted: scanned.externalVolumeMounted,
@@ -1372,7 +1492,15 @@ export function createWorkbenchServer({
     csrfToken,
     async listen() {
       setupWatchers();
+      try {
+        const initScanned = refreshScan({ force: true });
+        syncProjectWatchers(initScanned);
+        lastBroadcastFingerprint = computeProjectsFingerprint(initScanned);
+      } catch {
+        // 忽略首扫异常，等待后续请求或巡检恢复
+      }
       startRuntimeLoop();
+      startStateWatchLoop();
       await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, host, resolve);
@@ -1381,8 +1509,17 @@ export function createWorkbenchServer({
       return { host, port: typeof addr === "object" && addr ? addr.port : port };
     },
     async close() {
+      if (stateWatchTimer) clearInterval(stateWatchTimer);
       if (runtimeTimer) clearInterval(runtimeTimer);
       if (broadcastTimer) clearTimeout(broadcastTimer);
+      for (const w of projectWatchers.values()) {
+        try {
+          w.close();
+        } catch {
+          // 忽略
+        }
+      }
+      projectWatchers.clear();
       for (const w of watchers) {
         try {
           w.close();

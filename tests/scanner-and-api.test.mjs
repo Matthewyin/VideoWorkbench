@@ -1721,3 +1721,130 @@ test("普通确认门禁自定义备注透传至 Orca 会话且保留规范签�
   assert.equal(sentAfterEmpty.length, 2);
   assert.equal(sentAfterEmpty[1], "同意按此预览继续");
 });
+
+test("wb_state.py patch 修改磁盘门禁状态后 SSE 自动推送 project_updated 实时刷新", async (t) => {
+  const tmp = fixtureDir("wb-auto-sse-");
+  const travelRoot = path.join(tmp, "travel");
+  const projDir = path.join(travelRoot, "projects", "demo-auto-sse");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath } = createFakeOrcaStub(binDir);
+  writeJson(path.join(projDir, "scenic.json"), { slug: "demo-auto-sse" });
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-auto-sse",
+    title: "自动刷新测试片",
+    skill: "scenic-history-video",
+    status: "running",
+    pendingGate: null,
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    statePollMs: 400,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  let sseReq = null;
+  t.after(async () => {
+    sseReq?.destroy();
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 初始详情应无门禁
+  const initialRes = await httpRequest(`${baseUrl}/api/projects/demo-auto-sse`);
+  assert.equal(initialRes.status, 200);
+  assert.equal(initialRes.json.project.pendingGates.length, 0);
+
+  // 打开真实 SSE 长连接，等待首包 snapshot 后再由外部脚本改写磁盘 state.json
+  let snapshotResolved = false;
+  let updateResolved = false;
+  let buffer = "";
+  let resolveSnapshot;
+  let resolveUpdated;
+  let rejectUpdated;
+
+  const snapshotPromise = new Promise((resolve) => { resolveSnapshot = resolve; });
+  const updatedPromise = new Promise((resolve, reject) => {
+    resolveUpdated = resolve;
+    rejectUpdated = reject;
+  });
+
+  const timeoutTimer = setTimeout(() => {
+    if (!updateResolved) rejectUpdated(new Error("timed out waiting for SSE project_updated within 2500ms"));
+  }, 2500);
+
+  sseReq = http.get(`${baseUrl}/api/events`, (res) => {
+    assert.equal(res.statusCode, 200);
+    res.setEncoding("utf8");
+    res.on("data", (chunk) => {
+      buffer += chunk;
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        const lines = block.split("\n");
+        const evLine = lines.find((l) => l.startsWith("event: "));
+        const dataLine = lines.find((l) => l.startsWith("data: "));
+        const evName = evLine ? evLine.slice(7).trim() : "";
+        let payload = null;
+        if (dataLine) {
+          try { payload = JSON.parse(dataLine.slice(6)); } catch { payload = null; }
+        }
+        if (evName === "snapshot" && !snapshotResolved) {
+          snapshotResolved = true;
+          resolveSnapshot(payload);
+        } else if (evName === "project_updated" && snapshotResolved && !updateResolved) {
+          updateResolved = true;
+          clearTimeout(timeoutTimer);
+          resolveUpdated(payload);
+        }
+      }
+    });
+  });
+  sseReq.on("error", () => {});
+
+  await snapshotPromise;
+
+  // 不调用任何工作台写 API，直接通过 wb_state.py patch 挂起新门禁
+  execFileSync(
+    process.env.WORKBENCH_PYTHON_BIN || "python3",
+    [
+      path.resolve("scripts/wb_state.py"),
+      "patch",
+      "--project",
+      projDir,
+      "--json",
+      JSON.stringify({
+        status: "needs_user",
+        pendingGate: {
+          gateId: "g-auto-1",
+          scope: "narration-v4",
+          kind: "general_confirm",
+          title: "Step 2 · 自动刷新测试门禁",
+        },
+      }),
+    ],
+    { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1" } },
+  );
+
+  const eventPayload = await updatedPromise;
+  assert.ok(eventPayload, "should receive project_updated payload");
+
+  const updatedRes = await httpRequest(`${baseUrl}/api/projects/demo-auto-sse`);
+  assert.equal(updatedRes.status, 200);
+  assert.equal(updatedRes.json.project.status, "needs_user");
+  assert.equal(updatedRes.json.project.pendingGates[0]?.gateId, "g-auto-1");
+});

@@ -50,6 +50,8 @@ let sseUnsubscribe = null;
 let appDataStarted = false;
 let currentLanBase = '';
 let isAuthenticated = false;
+let lastNotifiedGateKey = '';
+let initialDetailLoaded = false;
 
 function stopRealtime() {
   if (refreshTimer) {
@@ -61,6 +63,8 @@ function stopRealtime() {
     sseUnsubscribe = null;
   }
   appDataStarted = false;
+  lastNotifiedGateKey = '';
+  initialDetailLoaded = false;
 }
 
 function closeLanModal() {
@@ -414,15 +418,44 @@ async function loadDetail(slug, refresh = false) {
   try {
     const res = await apiProjectDetail(slug, refresh);
     if (state.activeSlug === slug) {
-      if (state.activeDetail?.slug !== slug) {
-        state.aspect = res.project?.tracksSummary?.find((t) => t.id === 'main')?.versions?.[0]?.aspect ||
-          (res.project?.canvas?.width > res.project?.canvas?.height ? '16x9' : '9x16');
+      const nextProject = res.project || null;
+      const isSwitch = state.activeDetail?.slug !== slug;
+      if (isSwitch) {
+        state.aspect = nextProject?.tracksSummary?.find((t) => t.id === 'main')?.versions?.[0]?.aspect ||
+          (nextProject?.canvas?.width > nextProject?.canvas?.height ? '16x9' : '9x16');
         state.activeLens = '';
         state.activeStepId = '';
         state.stageMediaOverride = null;
       }
-      state.activeDetail = res.project || null;
+
+      const nextGate = Array.isArray(nextProject?.pendingGates) ? nextProject.pendingGates[0] : null;
+      const nextGateKey = nextGate ? `${slug}:${nextGate.gateId}` : '';
+      const hasNewGate = !isSwitch && initialDetailLoaded && Boolean(nextGateKey) && nextGateKey !== lastNotifiedGateKey;
+
+      if (hasNewGate) {
+        const matchedStep = Array.isArray(nextProject?.steps)
+          ? nextProject.steps.find((s) => s.gateScope === nextGate.scope)
+          : null;
+        if (matchedStep) {
+          state.activeStepId = matchedStep.id;
+        }
+      }
+
+      state.activeDetail = nextProject;
+      lastNotifiedGateKey = nextGateKey;
+      initialDetailLoaded = true;
+
+      const activeEl = document.activeElement;
+      const isEditingField = activeEl && ['input', 'textarea', 'select'].includes(activeEl.tagName?.toLowerCase());
       renderActiveView();
+
+      if (hasNewGate) {
+        showToast(`新阶段待拍板：${nextGate.title || nextGate.scope}`, 'info');
+        if (!isEditingField) {
+          const rightPane = document.querySelector('.wb-pane-right');
+          if (rightPane) rightPane.scrollTop = 0;
+        }
+      }
     }
   } catch (err) {
     showToast(`读取项目详情失败：${err.message}`, 'error');
@@ -462,7 +495,7 @@ function scheduleRefresh(slug) {
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     if (!slug || slug === state.activeSlug) {
-      refreshAll();
+      refreshAll(true);
     }
   }, 250);
 }
@@ -519,6 +552,13 @@ function bindGlobalEvents() {
       }
     } finally {
       if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  // 后台切回前台时补刷一次，防止休眠期间遗漏门禁变更事件
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && isAuthenticated) {
+      scheduleRefresh();
     }
   });
 

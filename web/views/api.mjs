@@ -312,28 +312,53 @@ export function mediaUrlFor(item, fallbackRoot = '') {
   return '';
 }
 
-// 11. SSE 订阅（自动断开旧连接并支持事件分发）
+// 11. SSE 订阅（自动断开旧连接，并在彻底断开时延迟自愈重连）
 export function subscribeEvents(handlers) {
-  const es = new EventSource('/api/events');
-  if (handlers.onSnapshot) {
-    es.addEventListener('snapshot', (e) => {
-      try { handlers.onSnapshot(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
-    });
-  }
-  if (handlers.onProjectUpdated) {
-    es.addEventListener('project_updated', (e) => {
-      try { handlers.onProjectUpdated(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
-    });
-  }
-  if (handlers.onRuntimeTick) {
-    es.addEventListener('runtime_tick', (e) => {
-      try { handlers.onRuntimeTick(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
-    });
-  }
-  if (handlers.onError) {
-    es.onerror = () => handlers.onError();
-  }
-  return () => es.close();
+  let closed = false;
+  let es = null;
+  let reconnectTimer = null;
+
+  const connect = () => {
+    if (closed) return;
+    es = new EventSource('/api/events');
+    if (handlers.onSnapshot) {
+      es.addEventListener('snapshot', (e) => {
+        try { handlers.onSnapshot(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
+      });
+    }
+    if (handlers.onProjectUpdated) {
+      es.addEventListener('project_updated', (e) => {
+        try { handlers.onProjectUpdated(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
+      });
+    }
+    if (handlers.onRuntimeTick) {
+      es.addEventListener('runtime_tick', (e) => {
+        try { handlers.onRuntimeTick(JSON.parse(e.data)); } catch { /* 忽略格式异常事件 */ }
+      });
+    }
+    es.onerror = () => {
+      if (handlers.onError) handlers.onError();
+      // 服务端重启或闪断导致浏览器放弃内置重连时，自动重建 SSE 连接
+      if (!closed && es && es.readyState === EventSource.CLOSED) {
+        es.close();
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connect, 2500);
+      }
+    };
+  };
+
+  connect();
+  return () => {
+    closed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
 }
 
 export function statusLabel(status) {

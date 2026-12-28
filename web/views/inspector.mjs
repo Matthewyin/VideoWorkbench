@@ -5,6 +5,9 @@ import {
   escapeHtml,
   copyText,
   mediaUrlFor,
+  docUrlFor,
+  isDocPath,
+  isMediaPath,
   formatTimecode,
   formatBytes,
   apiPullRemoteFrame,
@@ -13,9 +16,11 @@ import {
   statusClass,
 } from './api.mjs';
 
+let activeResizeObserver = null;
+
 // 将后端返回的 defaultLens 别名统一映射到审片器透镜 ID
 export function normalizeLens(rawLens) {
-  if (['youtube', 'wechatArticle', 'xhsTopic', 'xhsArchival'].includes(rawLens)) return rawLens;
+  if (['youtube', 'wechatArticle', 'xhsTopic', 'xhsArchival', 'gateDoc'].includes(rawLens)) return rawLens;
   const s = String(rawLens || '').toLowerCase();
   if (s === 'frame' || s === 'ruler' || s === 'single') return 'single';
   if (s === 'compare' || s === 'seam') return 'seam';
@@ -506,7 +511,75 @@ function renderSheetStepView(project, activeStep) {
   `;
 }
 
-export function renderInspector(container, project, activeStep, uiState, callbacks) {
+function extractGateAttachments(project, activeGate) {
+  const rawList = Array.isArray(activeGate?.artifacts) ? activeGate.artifacts : [];
+  const gateMediaItems = [];
+  const gateDocItems = [];
+  for (const a of rawList) {
+    const obj = typeof a === 'string'
+      ? { root: project?.slug, relPath: a.replace(/\\/g, '/').trim(), label: a.trim(), url: '' }
+      : (a && typeof a === 'object'
+        ? {
+            root: a.root || project?.slug,
+            relPath: String(a.relPath || a.path || '').replace(/\\/g, '/').trim(),
+            label: String(a.label || a.relPath || a.path || '').trim(),
+            url: a.url || '',
+          }
+        : null);
+    if (!obj || !obj.relPath || obj.relPath.startsWith('/') || obj.relPath.split('/').includes('..')) continue;
+    const baseName = obj.relPath.split('/').pop() || obj.label || obj.relPath;
+    if (isDocPath(obj.relPath)) {
+      gateDocItems.push({ ...obj, shortLabel: baseName, docUrl: docUrlFor(obj.root, obj.relPath) });
+    } else if (isMediaPath(obj.relPath)) {
+      const url = obj.url || mediaUrlFor({ root: obj.root, relPath: obj.relPath }, project?.slug);
+      if (!url) continue;
+      gateMediaItems.push({
+        ...obj,
+        shortLabel: baseName,
+        url,
+        kind: isVideoUrl(url) ? 'video' : (isAudioUrl(url) ? 'audio' : 'image'),
+        isReferenceAsset: true,
+      });
+    }
+  }
+  return { gateMediaItems, gateDocItems };
+}
+
+function clampZoom(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(0.5, Math.min(4.0, Math.round(n * 100) / 100));
+}
+
+function renderGateStripHtml({ gateMediaItems, gateDocItems, lens, activeMediaUrl, activeDocIdx }) {
+  if (gateMediaItems.length === 0 && gateDocItems.length === 0) return '';
+  const activeDoc = lens === 'gateDoc' ? gateDocItems[activeDocIdx] || null : null;
+  const mediaBtns = gateMediaItems.map((it, idx) => {
+    const active = lens === 'single' && activeMediaUrl === it.url;
+    return `<button type="button" class="wb-strip-btn ${active ? 'is-active' : ''}" data-gate-media-idx="${idx}" title="${escapeHtml(it.relPath)}">${escapeHtml(it.shortLabel)}</button>`;
+  }).join('');
+  const docBtns = gateDocItems.map((it, idx) => {
+    const active = lens === 'gateDoc' && activeDocIdx === idx;
+    return `<button type="button" class="wb-strip-btn ${active ? 'is-active' : ''}" data-gate-doc-idx="${idx}" title="${escapeHtml(it.relPath)}">${escapeHtml(it.shortLabel)}</button>`;
+  }).join('');
+  const openLink = activeDoc
+    ? `<a class="wb-inline-action wb-strip-open" href="${escapeHtml(activeDoc.docUrl)}" target="_blank" rel="noopener">新标签页打开</a>`
+    : '';
+  return `
+    <div class="wb-gate-strip" aria-label="当前门禁附件快切">
+      <span class="wb-strip-label">门禁附件</span>
+      <div class="wb-strip-items">${mediaBtns}${docBtns}</div>
+      ${openLink}
+    </div>
+  `;
+}
+
+export function renderInspector(container, project, activeStep, uiState, callbacks, activeGate = null) {
+  if (activeResizeObserver) {
+    activeResizeObserver.disconnect();
+    activeResizeObserver = null;
+  }
+
   if (!project) {
     container.innerHTML = `<div class="wb-stage-body"><p class="wb-subtext">请先在顶栏或片库中选择一部影片。</p></div>`;
     return;
@@ -514,10 +587,46 @@ export function renderInspector(container, project, activeStep, uiState, callbac
 
   const fps = Number(findProfile(project, uiState.aspect)?.canvas?.fps || project?.canvas?.fps) || (project?.skill === 'cooking-process-video' ? 24 : 30);
   const isLandscape = uiState.aspect === '16x9';
-  const lens = normalizeLens(uiState.activeLens || activeStep?.defaultLens || 'single');
-  const showRuler = uiState.showRuler !== false;
-  const media = pickPrimaryMedia(project, activeStep, uiState.stageMediaOverride, uiState.aspect);
+  const { gateMediaItems, gateDocItems } = extractGateAttachments(project, activeGate);
+  const baseMedia = pickPrimaryMedia(project, activeStep, uiState.stageMediaOverride, uiState.aspect);
   const compareList = pickCompareList(project, activeStep);
+
+  let media = baseMedia;
+  let lens = normalizeLens(uiState.activeLens || activeStep?.defaultLens || 'single');
+
+  // 无成片视频阶段且用户未手动切透镜时，按门禁附件与既有素材智能填充舞台
+  if (!uiState.userPickedLens && !uiState.stageMediaOverride && !baseMedia) {
+    if (gateMediaItems.length > 0) {
+      const idx = Math.max(0, Math.min(gateMediaItems.length - 1, Number(uiState.gateMediaIdx) || 0));
+      media = gateMediaItems[idx];
+      lens = 'single';
+    } else if (gateDocItems.length > 0) {
+      lens = 'gateDoc';
+    } else if (project?.ttsCompliance?.segments?.length > 0) {
+      lens = 'tts';
+    } else if (project?.cabinets?.archivalPhotos?.length > 0) {
+      const p = project.cabinets.archivalPhotos[0];
+      const url = mediaUrlFor(p, project?.slug);
+      if (url) {
+        media = {
+          url,
+          label: p.label || p.name || p.relPath || '馆藏老照片',
+          kind: isVideoUrl(url) ? 'video' : (isAudioUrl(url) ? 'audio' : 'image'),
+          sha256: p.sha256 || '',
+          raw: p,
+          isReferenceAsset: true,
+        };
+        lens = 'single';
+      }
+    }
+  }
+
+  const activeDocIdx = Math.max(0, Math.min(Math.max(0, gateDocItems.length - 1), Number(uiState.gateDocIdx) || 0));
+
+  // 用户未手动拨动标尺开关时，仅视频媒体默认开启五分区红线标尺
+  const seamHasVideo = lens === 'seam' && compareList.some((x) => isVideoUrl(x.url));
+  const isVideoMedia = media?.kind === 'video' || seamHasVideo;
+  const showRuler = uiState.rulerUserToggled ? uiState.showRuler !== false : isVideoMedia;
 
   const lensItems = [
     { id: 'single', label: isLandscape ? '16:9 单画幅' : '9:16 单画幅' },
@@ -527,15 +636,37 @@ export function renderInspector(container, project, activeStep, uiState, callbac
     { id: 'feed', label: '封面缩略模拟' },
     { id: 'tts', label: '配音字幕核查' },
     { id: 'sandbox', label: '小工具沙盒' },
+    ...(gateDocItems.length > 0 ? [{ id: 'gateDoc', label: '门禁文稿' }] : []),
     ...(project.skill === 'scenic-history-video' ? [{ id: 'wechat', label: '公众号贴图' }] : []),
     ...(activeStep?.defaultLens === 'sheet' ? [{ id: 'sheet', label: '阶段文稿' }] : []),
   ];
 
+  const isCanvasMode = lens === 'single' && (media?.kind === 'video' || media?.kind === 'image');
+  const isDocStageMode = lens === 'gateDoc';
   const showRulerToggle = (lens === 'single' && media?.raw?.aspect !== '3x4') || lens === 'seam';
   const showScrubber = lens === 'single' && media?.kind === 'video';
+  const showGateStrip = (lens === 'single' || lens === 'gateDoc') && (gateMediaItems.length > 0 || gateDocItems.length > 0);
+  const mediaKey = isCanvasMode ? `${project.slug}|${activeStep?.id || ''}|${media.url}` : '';
+
+  // 仅当媒体身份变化时复位画布变换；SSE 刷新同一画面时完整保留缩放与平移
+  if (isCanvasMode && uiState.canvasMediaKey !== mediaKey) {
+    uiState.canvasZoom = 1;
+    uiState.canvasPanX = 0;
+    uiState.canvasPanY = 0;
+    uiState.canvasMediaKey = mediaKey;
+  }
+  const currentZoom = clampZoom(uiState.canvasZoom ?? 1);
+  const currentPanX = currentZoom <= 1 ? 0 : (Number(uiState.canvasPanX) || 0);
+  const currentPanY = currentZoom <= 1 ? 0 : (Number(uiState.canvasPanY) || 0);
 
   let bodyHtml = '';
-  if (['youtube', 'wechatArticle', 'xhsTopic', 'xhsArchival'].includes(lens)) {
+  if (lens === 'gateDoc') {
+    const doc = gateDocItems[activeDocIdx] || null;
+    const embedDocUrl = doc ? `${doc.docUrl}${doc.docUrl.includes('?') ? '&' : '?'}embed=1` : '';
+    bodyHtml = doc
+      ? `<iframe class="wb-stage-doc-frame" src="${escapeHtml(embedDocUrl)}" title="门禁文稿 · ${escapeHtml(doc.shortLabel)}"></iframe>`
+      : `<div class="wb-media-placeholder"><div class="wb-h3">当前门禁暂无可内嵌文稿</div><p class="wb-subtext">可切换其他审片透镜或打开五轨材料灯箱。</p></div>`;
+  } else if (['youtube', 'wechatArticle', 'xhsTopic', 'xhsArchival'].includes(lens)) {
     bodyHtml = `<div class="wb-sheet">${renderDelivery(project.cabinets, lens)}</div>`;
   } else if (lens === 'tts') {
     bodyHtml = renderTtsComplianceView(project);
@@ -606,42 +737,75 @@ export function renderInspector(container, project, activeStep, uiState, callbac
         }).join('')}
       </div>
     `;
+  } else if (isCanvasMode) {
+    // 自适应撑满视口 + 缩放平移画布（SVG 标尺随画面 1:1 严格同步变换）
+    const frameClass = media?.raw?.aspect === '3x4'
+      ? 'is-3x4'
+      : (media.isReferenceAsset && media.kind === 'image' && !showRuler)
+        ? 'is-natural'
+        : (isLandscape ? 'is-16x9' : 'is-9x16');
+    const inner = media.kind === 'video'
+      ? `<video id="stageVideo" src="${escapeHtml(media.url)}" ${showRuler ? '' : 'controls'} preload="metadata" playsinline></video>`
+      : `<img id="stageImage" src="${escapeHtml(media.url)}" alt="${escapeHtml(media.label)}" draggable="false">`;
+    bodyHtml = `
+      <div class="wb-canvas-viewport ${currentZoom > 1 ? 'is-zoomed' : ''}" id="canvasViewport">
+        <div class="wb-canvas-mover" id="canvasMover" style="transform:translate3d(${currentPanX}px, ${currentPanY}px, 0) scale(${currentZoom});">
+          <div class="wb-media-frame ${frameClass}" id="canvasMediaFrame">
+            ${inner}
+            ${showRuler && frameClass !== 'is-3x4' ? buildSweetRulerSvg(project, isLandscape, uiState.aspect) : ''}
+          </div>
+        </div>
+      </div>
+      <div class="wb-canvas-toolbar">
+        <div class="wb-zoom-group" role="group" aria-label="画布缩放控制">
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" id="zoomOutBtn" title="缩小 25%">−</button>
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" id="zoomFitBtn" title="适应视口并复位">适应</button>
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" data-zoom-preset="1.5">150%</button>
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" data-zoom-preset="2">200%</button>
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" data-zoom-preset="3">300%</button>
+          <button type="button" class="wb-btn-secondary wb-zoom-btn" id="zoomInBtn" title="放大 25%">+</button>
+          <span class="wb-zoom-readout" id="zoomPctLabel">${Math.round(currentZoom * 100)}%</span>
+        </div>
+        <div class="wb-canvas-meta">
+          <span class="wb-subtext wb-canvas-label" title="${escapeHtml(media.label)}">${escapeHtml(media.label)}</span>
+          ${uiState.stageMediaOverride ? '<button type="button" class="wb-inline-action" id="clearMediaOverrideBtn">恢复阶段默认</button>' : ''}
+        </div>
+      </div>
+    `;
   } else {
-    // 默认单画幅视频或图片检视
-    const frameClass = media?.raw?.aspect === '3x4' ? 'is-3x4' : isLandscape ? 'is-16x9' : 'is-9x16';
-    let inner = '';
-    if (media?.kind === 'video') {
-      inner = `<video id="stageVideo" src="${escapeHtml(media.url)}" ${showRuler ? '' : 'controls'} preload="metadata" playsinline></video>`;
-    } else if (media?.kind === 'audio') {
-      inner = `
-        <div class="wb-media-placeholder">
-          <div class="wb-h3">${escapeHtml(media.label)}</div>
-          <audio controls src="${escapeHtml(media.url)}" style="width:90%;margin-top:8px;"></audio>
+    // 音频或无媒体占位
+    if (media?.kind === 'audio') {
+      bodyHtml = `
+        <div class="wb-frame-col">
+          <div class="wb-media-frame ${isLandscape ? 'is-16x9' : 'is-9x16'}">
+            <div class="wb-media-placeholder">
+              <div class="wb-h3">${escapeHtml(media.label)}</div>
+              <audio controls src="${escapeHtml(media.url)}" style="width:90%;margin-top:8px;"></audio>
+            </div>
+          </div>
+          <div class="wb-frame-caption">
+            ${escapeHtml(media.label)}
+            ${uiState.stageMediaOverride ? ' · <button type="button" class="wb-inline-action" id="clearMediaOverrideBtn">恢复阶段默认</button>' : ''}
+          </div>
         </div>
       `;
-    } else if (media?.kind === 'image') {
-      inner = `<img src="${escapeHtml(media.url)}" alt="${escapeHtml(media.label)}">`;
     } else {
-      inner = `
+      bodyHtml = `
         <div class="wb-media-placeholder">
           <div class="wb-h3">当前阶段暂无本机媒体</div>
           <p class="wb-subtext">可从五轨材料灯箱挑选文件送入舞台，或按需从远端算力节点单抽指定帧。</p>
         </div>
       `;
     }
-    bodyHtml = `
-      <div class="wb-frame-col">
-        <div class="wb-media-frame ${frameClass}">
-          ${inner}
-          ${showRuler && media?.kind !== 'audio' && frameClass !== 'is-3x4' ? buildSweetRulerSvg(project, isLandscape, uiState.aspect) : ''}
-        </div>
-        <div class="wb-frame-caption">
-          ${escapeHtml(media?.label || activeStep?.label || '')}
-          ${uiState.stageMediaOverride ? ' · <button type="button" class="wb-btn-secondary" id="clearMediaOverrideBtn">恢复阶段默认</button>' : ''}
-        </div>
-      </div>
-    `;
   }
+
+  const gateStripHtml = showGateStrip
+    ? renderGateStripHtml({ gateMediaItems, gateDocItems, lens, activeMediaUrl: media?.url || '', activeDocIdx })
+    : '';
+
+  const stageBodyClass = isCanvasMode
+    ? 'wb-stage-body is-canvas-stage'
+    : (isDocStageMode ? 'wb-stage-body is-doc-stage' : 'wb-stage-body');
 
   const remotePullHtml = `
     <div class="wb-pull-row">
@@ -664,10 +828,13 @@ export function renderInspector(container, project, activeStep, uiState, callbac
             <span>五分区黄金甜区标尺</span>
           </label>
         ` : ''}
+        <button type="button" class="wb-btn-secondary" id="focusCanvasBtn">${uiState.focusCanvas ? '展开侧栏 (F)' : '专注画布 (F)'}</button>
       </div>
     </div>
 
-    <div class="wb-stage-body">
+    ${gateStripHtml}
+
+    <div class="${stageBodyClass}">
       ${bodyHtml}
     </div>
 
@@ -678,7 +845,7 @@ export function renderInspector(container, project, activeStep, uiState, callbac
         <button type="button" class="wb-btn-secondary" id="stepNextBtn" title="快捷键 →">下一帧</button>
         <input type="range" class="wb-range" id="videoScrubber" min="0" max="1000" value="0" aria-label="逐帧时间轴">
         <span class="wb-subtext" id="frameCounter">F0 · 00:00.00 (${fps} fps)</span>
-      ` : `<span class="wb-subtext">当前画布 ${media?.raw?.aspect === '3x4' ? '3:4' : isLandscape ? '1920×1080' : '1080×1920'} · ${fps} fps</span>`}
+      ` : `<span class="wb-subtext">${isDocStageMode ? '门禁文稿内嵌阅读' : `当前画布 ${media?.raw?.aspect === '3x4' ? '3:4' : isLandscape ? '1920×1080' : '1080×1920'} · ${fps} fps`}</span>`}
       ${remotePullHtml}
     </div>
   `;
@@ -687,6 +854,164 @@ export function renderInspector(container, project, activeStep, uiState, callbac
   container.querySelectorAll('[data-lens]').forEach((btn) => {
     btn.addEventListener('click', () => callbacks.onLensChange(btn.dataset.lens));
   });
+
+  // 绑定专注画布宽屏开关
+  container.querySelector('#focusCanvasBtn')?.addEventListener('click', () => {
+    callbacks.onToggleFocusCanvas?.();
+  });
+
+  // 绑定门禁附件快切条
+  container.querySelectorAll('[data-gate-media-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.gateMediaIdx);
+      const item = gateMediaItems[idx];
+      if (!item) return;
+      if (baseMedia) {
+        callbacks.onPreviewMedia({ ...item, isReferenceAsset: true });
+      } else {
+        callbacks.onSelectGateMedia?.(idx);
+      }
+    });
+  });
+  container.querySelectorAll('[data-gate-doc-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      callbacks.onSelectGateDoc?.(Number(btn.dataset.gateDocIdx));
+    });
+  });
+
+  // 绑定单画幅自适应撑满视口、无级缩放（50%–400%）与抓手拖拽平移
+  if (isCanvasMode) {
+    const viewport = container.querySelector('#canvasViewport');
+    const mover = container.querySelector('#canvasMover');
+    const frame = container.querySelector('#canvasMediaFrame');
+    const zoomLabel = container.querySelector('#zoomPctLabel');
+    const stageImg = container.querySelector('#stageImage');
+
+    if (viewport && mover && frame) {
+      let zoom = currentZoom;
+      let panX = currentPanX;
+      let panY = currentPanY;
+
+      const fitCanvasFrame = () => {
+        const vw = viewport.clientWidth;
+        const vh = viewport.clientHeight;
+        if (vw < 40 || vh < 40) return;
+        const availW = Math.max(120, vw - 24);
+        const availH = Math.max(120, vh - 24);
+        let ratio = isLandscape ? (16 / 9) : (9 / 16);
+        if (media?.raw?.aspect === '3x4') {
+          ratio = 3 / 4;
+        } else if (media.isReferenceAsset && media.kind === 'image' && !showRuler && stageImg?.naturalWidth > 0 && stageImg?.naturalHeight > 0) {
+          ratio = stageImg.naturalWidth / stageImg.naturalHeight;
+        }
+        let fitW = availW;
+        let fitH = fitW / ratio;
+        if (fitH > availH) {
+          fitH = availH;
+          fitW = fitH * ratio;
+        }
+        frame.style.width = `${Math.round(fitW)}px`;
+        frame.style.height = `${Math.round(fitH)}px`;
+        frame.style.aspectRatio = String(ratio);
+      };
+
+      const applyTransform = (nextZoom, nextPanX, nextPanY) => {
+        zoom = clampZoom(nextZoom);
+        if (zoom <= 1) {
+          panX = 0;
+          panY = 0;
+        } else {
+          panX = Math.round(nextPanX * 10) / 10;
+          panY = Math.round(nextPanY * 10) / 10;
+        }
+        mover.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${zoom})`;
+        if (zoomLabel) zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+        viewport.classList.toggle('is-zoomed', zoom > 1);
+        callbacks.onCanvasTransformChange?.({ zoom, panX, panY, mediaKey });
+      };
+
+      const isVideoControlsHit = (e) => {
+        if (e.target?.tagName !== 'VIDEO' || !e.target.hasAttribute('controls')) return false;
+        const rect = e.target.getBoundingClientRect();
+        return e.clientY >= rect.bottom - 48;
+      };
+
+      fitCanvasFrame();
+      applyTransform(zoom, panX, panY);
+
+      if (stageImg && media.isReferenceAsset && !showRuler) {
+        if (!stageImg.complete) {
+          stageImg.addEventListener('load', fitCanvasFrame, { once: true });
+        }
+      }
+
+      if (typeof ResizeObserver === 'function') {
+        activeResizeObserver = new ResizeObserver(fitCanvasFrame);
+        activeResizeObserver.observe(viewport);
+      }
+
+      container.querySelector('#zoomOutBtn')?.addEventListener('click', () => applyTransform(zoom - 0.25, panX, panY));
+      container.querySelector('#zoomInBtn')?.addEventListener('click', () => applyTransform(zoom + 0.25, panX, panY));
+      container.querySelector('#zoomFitBtn')?.addEventListener('click', () => applyTransform(1, 0, 0));
+      container.querySelectorAll('[data-zoom-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => applyTransform(Number(btn.dataset.zoomPreset), panX, panY));
+      });
+
+      viewport.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const prevZoom = zoom;
+        const sensitivity = e.ctrlKey ? 0.01 : 0.0025;
+        const clampedDelta = Math.max(-240, Math.min(240, e.deltaY));
+        const nextZoom = clampZoom(prevZoom * Math.exp(-clampedDelta * sensitivity));
+        if (nextZoom === prevZoom) return;
+        if (nextZoom <= 1) {
+          applyTransform(nextZoom, 0, 0);
+          return;
+        }
+        const rect = viewport.getBoundingClientRect();
+        const cx = e.clientX - (rect.left + rect.width / 2);
+        const cy = e.clientY - (rect.top + rect.height / 2);
+        const scaleRatio = nextZoom / prevZoom;
+        applyTransform(nextZoom, cx - (cx - panX) * scaleRatio, cy - (cy - panY) * scaleRatio);
+      }, { passive: false });
+
+      let dragging = false;
+      let startX = 0;
+      let startY = 0;
+      let startPanX = 0;
+      let startPanY = 0;
+
+      viewport.addEventListener('pointerdown', (e) => {
+        if (zoom <= 1 || e.button !== 0 || isVideoControlsHit(e)) return;
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startPanX = panX;
+        startPanY = panY;
+        viewport.classList.add('is-dragging');
+        try { viewport.setPointerCapture(e.pointerId); } catch { /* 忽略合成事件异常 */ }
+      });
+
+      viewport.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        applyTransform(zoom, startPanX + (e.clientX - startX), startPanY + (e.clientY - startY));
+      });
+
+      const stopDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        viewport.classList.remove('is-dragging');
+        try { viewport.releasePointerCapture(e.pointerId); } catch { /* 忽略释放异常 */ }
+      };
+      viewport.addEventListener('pointerup', stopDrag);
+      viewport.addEventListener('pointercancel', stopDrag);
+
+      viewport.addEventListener('dblclick', (e) => {
+        if (isVideoControlsHit(e)) return;
+        applyTransform(1, 0, 0);
+      });
+    }
+  }
 
   // 绑定甜区标尺开关
   const rulerToggle = container.querySelector('#rulerToggle');

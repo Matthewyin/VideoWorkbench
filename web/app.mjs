@@ -32,7 +32,16 @@ const state = {
   externalVolumeMounted: true,
   activeStepId: '',
   activeLens: '',
+  userPickedLens: false,
   showRuler: true,
+  rulerUserToggled: false,
+  focusCanvas: false,
+  canvasZoom: 1,
+  canvasPanX: 0,
+  canvasPanY: 0,
+  canvasMediaKey: '',
+  gateMediaIdx: 0,
+  gateDocIdx: 0,
   showCapsuleGuard: true,
   feedWidth: 240,
   wipePct: 50,
@@ -279,9 +288,14 @@ function renderTopbar() {
 }
 
 function renderActiveView() {
+  const appEl = document.getElementById('wbApp');
   const cockpitEl = document.getElementById('viewCockpit');
   const lightboxEl = document.getElementById('viewLightbox');
   const slateEl = document.getElementById('viewSlate');
+
+  // 仅在审片驾驶舱模式下锁死桌面端一屏高度，其余视图保持整页自由滚动
+  appEl?.classList.toggle('is-cockpit-mode', state.mode === 'cockpit');
+  cockpitEl.classList.toggle('is-focus-canvas', state.mode === 'cockpit' && Boolean(state.focusCanvas));
 
   cockpitEl.classList.toggle('wb-hidden', state.mode !== 'cockpit');
   lightboxEl.classList.toggle('wb-hidden', state.mode !== 'lightbox');
@@ -294,18 +308,47 @@ function renderActiveView() {
       state.mode = m;
       renderActiveView();
     },
+    onToggleFocusCanvas: () => {
+      state.focusCanvas = !state.focusCanvas;
+      renderActiveView();
+    },
+    onCanvasTransformChange: ({ zoom, panX, panY, mediaKey }) => {
+      state.canvasZoom = zoom;
+      state.canvasPanX = panX;
+      state.canvasPanY = panY;
+      if (mediaKey !== undefined) state.canvasMediaKey = mediaKey;
+    },
     onStepSelect: (stepId, defaultLens) => {
       state.activeStepId = stepId;
-      state.activeLens = defaultLens || 'single';
+      state.activeLens = defaultLens || '';
+      state.userPickedLens = false;
+      state.gateMediaIdx = 0;
+      state.gateDocIdx = 0;
       state.stageMediaOverride = null;
       renderActiveView();
     },
     onLensChange: (lens) => {
       state.activeLens = lens;
+      state.userPickedLens = true;
+      renderActiveView();
+    },
+    onSelectGateMedia: (idx) => {
+      state.gateMediaIdx = idx;
+      state.stageMediaOverride = null;
+      state.activeLens = 'single';
+      state.userPickedLens = false;
+      renderActiveView();
+    },
+    onSelectGateDoc: (idx) => {
+      state.gateDocIdx = idx;
+      state.stageMediaOverride = null;
+      state.activeLens = 'gateDoc';
+      state.userPickedLens = true;
       renderActiveView();
     },
     onRulerToggle: (checked) => {
       state.showRuler = checked;
+      state.rulerUserToggled = true;
       renderActiveView();
     },
     onCapsuleToggle: (checked) => {
@@ -352,12 +395,14 @@ function renderActiveView() {
       if (item.track === 'archival') state.activeStepId = 'step55_archival';
       else if (item.track === 'main' && state.activeStepId === 'step55_archival') state.activeStepId = 'step5_master';
       state.activeLens = 'single';
+      state.userPickedLens = true;
       state.mode = 'cockpit';
       renderActiveView();
     },
     onOpenStageLens: (lens) => {
       state.stageMediaOverride = null;
       state.activeLens = lens;
+      state.userPickedLens = true;
       state.mode = 'cockpit';
       renderActiveView();
     },
@@ -424,8 +469,16 @@ async function loadDetail(slug, refresh = false) {
         state.aspect = nextProject?.tracksSummary?.find((t) => t.id === 'main')?.versions?.[0]?.aspect ||
           (nextProject?.canvas?.width > nextProject?.canvas?.height ? '16x9' : '9x16');
         state.activeLens = '';
+        state.userPickedLens = false;
         state.activeStepId = '';
         state.stageMediaOverride = null;
+        state.gateMediaIdx = 0;
+        state.gateDocIdx = 0;
+        state.canvasZoom = 1;
+        state.canvasPanX = 0;
+        state.canvasPanY = 0;
+        state.canvasMediaKey = '';
+        state.rulerUserToggled = false;
       }
 
       const nextGate = Array.isArray(nextProject?.pendingGates) ? nextProject.pendingGates[0] : null;
@@ -466,7 +519,15 @@ async function selectProject(slug) {
   state.activeSlug = slug;
   state.activeStepId = '';
   state.activeLens = '';
+  state.userPickedLens = false;
   state.stageMediaOverride = null;
+  state.gateMediaIdx = 0;
+  state.gateDocIdx = 0;
+  state.canvasZoom = 1;
+  state.canvasPanX = 0;
+  state.canvasPanY = 0;
+  state.canvasMediaKey = '';
+  state.rulerUserToggled = false;
   await loadDetail(slug);
 }
 
@@ -562,10 +623,19 @@ function bindGlobalEvents() {
     }
   });
 
-  // 键盘 Escape 关闭弹窗，← / → 精确按当前项目 FPS 逐帧步进
+  // 键盘 Escape 关闭弹窗或退出专注画布，F 切换专注画布，← / → 精确按当前项目 FPS 逐帧步进
   document.addEventListener('keydown', (e) => {
+    const lanModal = document.getElementById('wbLanModal');
+    const modalOpen = Boolean(lanModal && !lanModal.classList.contains('wb-hidden'));
     if (e.key === 'Escape') {
-      closeLanModal();
+      if (modalOpen) {
+        closeLanModal();
+        return;
+      }
+      if (isAuthenticated && state.mode === 'cockpit' && state.focusCanvas) {
+        state.focusCanvas = false;
+        renderActiveView();
+      }
       return;
     }
     const tag = e.target?.tagName?.toLowerCase();
@@ -573,6 +643,12 @@ function bindGlobalEvents() {
       return;
     }
     if (!isAuthenticated || state.mode !== 'cockpit') return;
+    if ((e.key === 'f' || e.key === 'F') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      state.focusCanvas = !state.focusCanvas;
+      renderActiveView();
+      e.preventDefault();
+      return;
+    }
     const fps = Number(state.activeDetail?.profiles?.[state.aspect]?.canvas?.fps || state.activeDetail?.canvas?.fps) || (state.activeDetail?.skill === 'cooking-process-video' ? 24 : 30);
     if (e.key === 'ArrowLeft') {
       if (stepVideoByFrame(-1, fps)) e.preventDefault();

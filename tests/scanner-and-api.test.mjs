@@ -1414,6 +1414,13 @@ fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process
   fs.writeFileSync(mdPath, richMd, "utf8");
   fs.writeFileSync(path.join(siteDir, "plain-note.txt"), "第一行\n<script>alert(9)</script>", "utf8");
   fs.writeFileSync(path.join(siteDir, "research", "资料笔记.md"), "# 资料笔记\n内容", "utf8");
+  fs.writeFileSync(path.join(siteDir, "research", "SHOT_SPECS-v1.json"), '{"shots":[{"id":"S01","note":"<script>x</script>"}]}', "utf8");
+  fs.writeFileSync(path.join(siteDir, "research", "broken.json"), '{bad json <tag>', "utf8");
+  fs.mkdirSync(path.join(siteDir, "公众号贴图"), { recursive: true });
+  fs.writeFileSync(path.join(siteDir, "公众号贴图", "微信回执.json"), JSON.stringify({ draft_id: "d-nested" }), "utf8");
+  fs.writeFileSync(path.join(siteDir, "youtube-drafts.json"), JSON.stringify({ token: "yt-secret" }), "utf8");
+  fs.mkdirSync(path.join(siteDir, ".workbench"), { recursive: true });
+  fs.writeFileSync(path.join(siteDir, ".workbench", "state.json"), JSON.stringify({ schema: 1, slug: "sample-bell-tower", title: "测试钟楼", skill: "scenic-history-video" }), "utf8");
   fs.writeFileSync(path.join(siteDir, "research", "pd-previews", "C09-detail.jpg"), Buffer.from("fake-jpg"));
   fs.writeFileSync(path.join(siteDir, "reviews", "审核记录-资料阶段.md"), "# 审核记录\n通过", "utf8");
   fs.writeFileSync(path.join(siteDir, "_orca_spec_step1.md"), "internal prompt", "utf8");
@@ -1515,8 +1522,39 @@ fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process
   assert.equal(rawMdRes.status, 200);
   assert.equal(rawMdRes.headers["content-type"], "text/plain; charset=utf-8");
 
-  // 2. /api/doc 安全边界：越界、敏感文件、非文本后缀返回 403，超限返回 413
-  for (const badPath of ["../old-yucong/发布稿.md", ".env", "微信回执.json", "secret-notes.md", "research/pd-previews/C09-detail.jpg", "run.sh", "tool.mjs"]) {
+  // 1d. 安全工程 JSON 返回 200 并以 2 空格美化缩进与代码块展示，非严格 JSON 原样转义
+  const jsonDocRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent("research/SHOT_SPECS-v1.json")}`);
+  assert.equal(jsonDocRes.status, 200);
+  assert.equal(jsonDocRes.headers["content-type"], "text/html; charset=utf-8");
+  const jsonDocHtml = jsonDocRes.body.toString("utf8");
+  assert.match(jsonDocHtml, /<pre id="docRawSource" class="wb-doc-code"><code class="language-json">/);
+  assert.ok(jsonDocHtml.includes('{\n  &quot;shots&quot;: ['));
+  assert.ok(jsonDocHtml.includes("&lt;script&gt;x&lt;/script&gt;"));
+  assert.equal(jsonDocHtml.includes("<script>x</script>"), false);
+
+  const brokenJsonRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent("research/broken.json")}`);
+  assert.equal(brokenJsonRes.status, 200);
+  assert.ok(brokenJsonRes.body.toString("utf8").includes("{bad json &lt;tag&gt;"));
+
+  // 1e. 内嵌模式 embed=1 添加 is-embed 类以隐藏重复字标并收窄边距
+  assert.equal(jsonDocHtml.includes('class="wb-doc-body"'), true);
+  const embedDocRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent("research/SHOT_SPECS-v1.json")}&embed=1`);
+  assert.equal(embedDocRes.status, 200);
+  assert.ok(embedDocRes.body.toString("utf8").includes('class="wb-doc-body is-embed"'));
+
+  // 2. /api/doc 安全边界：越界、敏感文件（含回执/drafts/.workbench/state.json）、非文本后缀返回 403，超限返回 413
+  for (const badPath of [
+    "../old-yucong/发布稿.md",
+    ".env",
+    "微信回执.json",
+    "公众号贴图/微信回执.json",
+    "youtube-drafts.json",
+    ".workbench/state.json",
+    "secret-notes.md",
+    "research/pd-previews/C09-detail.jpg",
+    "run.sh",
+    "tool.mjs",
+  ]) {
     const badRes = await httpGet(`${baseUrl}/api/doc?root=sample-bell-tower&path=${encodeURIComponent(badPath)}`);
     assert.equal(badRes.status, 403, `expected 403 for ${badPath}, got ${badRes.status}`);
   }
@@ -1565,7 +1603,17 @@ fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process
   assert.equal(noCsrfOpen.status, 403);
   assert.equal(noCsrfOpen.json.error, "csrf_invalid");
 
-  for (const forbidden of ["run.sh", "tool.mjs", "fake.app", ".env", "微信回执.json", "../old-yucong/发布稿.md"]) {
+  for (const forbidden of [
+    "run.sh",
+    "tool.mjs",
+    "fake.app",
+    ".env",
+    "微信回执.json",
+    "公众号贴图/微信回执.json",
+    "youtube-drafts.json",
+    ".workbench/state.json",
+    "../old-yucong/发布稿.md",
+  ]) {
     const r = await httpRequest(`${baseUrl}/api/open-local`, {
       method: "POST",
       headers: localHeaders,
@@ -1582,9 +1630,16 @@ fs.appendFileSync(${JSON.stringify(openLogFile)}, JSON.stringify({ args: process
   });
   assert.equal(openOk.status, 200);
   assert.equal(openOk.json.opened, "口播正文-v1.md");
+  const openJsonOk = await httpRequest(`${baseUrl}/api/open-local`, {
+    method: "POST",
+    headers: localHeaders,
+    json: { root: "sample-bell-tower", path: "research/SHOT_SPECS-v1.json" },
+  });
+  assert.equal(openJsonOk.status, 200);
   const openCalls = fs.readFileSync(openLogFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
-  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls.length, 2);
   assert.equal(openCalls[0][0], fs.realpathSync(mdPath));
+  assert.equal(openCalls[1][0], fs.realpathSync(path.join(siteDir, "research", "SHOT_SPECS-v1.json")));
 
   // 5. bootstrap 返回 isLoopback 且 scanner 正确聚合 processDocs、排除内部派单提示词与敏感文档
   const boot = await httpRequest(`${baseUrl}/api/bootstrap`);

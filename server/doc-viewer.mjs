@@ -1,9 +1,9 @@
 // 零依赖 Markdown 转安全 HTML 渲染器与 Warm Paper Studio 文稿阅读页模板
 import path from "node:path";
 
-export const DOC_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256)$/i;
+export const DOC_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256|json)$/i;
 export const MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
-export const OPEN_LOCAL_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|sha256|pdf|png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a)$/i;
+export const OPEN_LOCAL_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|sha256|json|pdf|png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a)$/i;
 export const DOC_MAX_BYTES = 5 * 1024 * 1024;
 
 const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|pdf)$/i;
@@ -579,6 +579,8 @@ export function renderDocPageHtml({
   content = "",
   isLoopback = false,
   isMarkdown = false,
+  isJson = false,
+  embed = false,
   isPathForbidden = defaultForbiddenCheck,
 } = {}) {
   const displayTitle = filmTitle || root;
@@ -586,6 +588,15 @@ export function renderDocPageHtml({
   const renderedHtml = isMarkdown
     ? renderMarkdownToSafeHtml(content, { root, relPath, isPathForbidden })
     : "";
+  let jsonDisplayContent = content;
+  if (isJson) {
+    try {
+      jsonDisplayContent = JSON.stringify(JSON.parse(content), null, 2);
+    } catch {
+      // 非严格 JSON 时回退为原样转义展示
+      jsonDisplayContent = content;
+    }
+  }
 
   const viewToggleHtml = isMarkdown
     ? `
@@ -605,7 +616,9 @@ export function renderDocPageHtml({
       <article id="docRenderedView" class="wb-doc-article">${renderedHtml}</article>
       <pre id="docRawSource" class="wb-doc-raw wb-hidden">${escapeHtml(content)}</pre>
     `
-    : `<pre id="docRawSource" class="wb-doc-raw">${escapeHtml(content)}</pre>`;
+    : isJson
+      ? `<pre id="docRawSource" class="wb-doc-code"><code class="language-json">${escapeHtml(jsonDisplayContent)}</code></pre>`
+      : `<pre id="docRawSource" class="wb-doc-raw">${escapeHtml(content)}</pre>`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -615,7 +628,7 @@ export function renderDocPageHtml({
   <title>${escapeHtml(fileName)} · ${escapeHtml(displayTitle)} · 制片台</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body class="wb-doc-body" data-root="${escapeHtml(root)}" data-path="${escapeHtml(relPath)}" data-loopback="${isLoopback ? "1" : "0"}" data-is-md="${isMarkdown ? "1" : "0"}">
+<body class="wb-doc-body${embed ? " is-embed" : ""}" data-root="${escapeHtml(root)}" data-path="${escapeHtml(relPath)}" data-loopback="${isLoopback ? "1" : "0"}" data-is-md="${isMarkdown ? "1" : "0"}">
   <header class="wb-doc-toolbar">
     <div class="wb-doc-toolbar-title">
       <span class="wb-doc-brand">制片台</span>

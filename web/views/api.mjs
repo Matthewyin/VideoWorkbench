@@ -82,7 +82,7 @@ const ERROR_MESSAGES = {
   too_many_attempts: '口令尝试次数过多，请 5 分钟后再试',
   loopback_only: '仅允许在本机浏览器执行该操作',
   env_access_code_locked: '当前口令由环境变量固定指定，请更新环境变量后重启服务',
-  doc_extension_forbidden: '仅支持阅读 Markdown 与纯文本文稿',
+  doc_extension_forbidden: '仅支持阅读 Markdown、JSON 与纯文本文稿',
   doc_too_large: '文稿超过 5 MiB 阅读上限，请用本地应用打开',
   open_extension_forbidden: '该文件类型不支持直接调起本地应用',
   open_local_failed: '调起本机应用失败',
@@ -275,7 +275,7 @@ export async function apiOpenLocal(root, relPath) {
 }
 
 // 10. 文稿与媒体地址构造
-export const DOC_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256)$/i;
+export const DOC_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256|json)$/i;
 export const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|pdf)$/i;
 
 export function isDocPath(relPath) {

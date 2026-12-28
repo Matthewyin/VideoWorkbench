@@ -146,7 +146,8 @@ function isSubPath(parentReal, childReal) {
 function isPathForbidden(relPath) {
   const normalized = String(relPath || "").replace(/\\/g, "/");
   const segments = normalized.split("/");
-  if (segments.some((s) => s === "..")) return true;
+  // 禁止目录穿越及访问 .workbench 内部运行状态文件
+  if (segments.some((s) => s === ".." || s.toLowerCase() === ".workbench")) return true;
   if (segments.some((s) => FORBIDDEN_MEDIA_RE.test(s))) return true;
   return FORBIDDEN_MEDIA_RE.test(normalized);
 }
@@ -1328,6 +1329,8 @@ export function createWorkbenchServer({
           content,
           isLoopback: isDirectLoopbackRequest(req),
           isMarkdown: MARKDOWN_EXT_RE.test(targetReal),
+          isJson: /\.json$/i.test(targetReal),
+          embed: reqUrl.searchParams.get("embed") === "1",
           isPathForbidden,
         });
         res.writeHead(200, {

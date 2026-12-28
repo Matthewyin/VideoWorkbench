@@ -165,7 +165,7 @@ function renderGateDescriptionHtml(description, artifacts) {
     byBase.get(base).push(art);
   }
 
-  const re = /《([^》\r\n]+\.(?:md|markdown|txt|srt|tsv|csv|log|sha256))》/gi;
+  const re = /《([^》\r\n]+\.(?:md|markdown|txt|srt|tsv|csv|log|sha256|json))》/gi;
   let out = '';
   let lastIdx = 0;
   for (const match of raw.matchAll(re)) {
@@ -663,8 +663,9 @@ export function renderCockpit(container, project, uiState, callbacks) {
   `;
 
   // 渲染中央暗房舞台
+  container.classList.toggle('is-focus-canvas', Boolean(uiState.focusCanvas));
   const inspectorMount = container.querySelector('#inspectorMount');
-  renderInspector(inspectorMount, project, activeStep, uiState, callbacks);
+  renderInspector(inspectorMount, project, activeStep, uiState, callbacks, activeGate);
 
   // 绑定左栏步骤切换
   container.querySelectorAll('[data-step-id]').forEach((btn) => {

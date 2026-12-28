@@ -1147,6 +1147,273 @@ pre, code, kbd, samp {
   border-color: var(--wb-green);
 }
 
+/* 自适应画布视口、缩放平移控件、门禁附件快切条与内嵌文稿框 */
+.wb-gate-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--wb-line);
+  min-width: 0;
+}
+
+.wb-strip-label {
+  flex: 0 0 auto;
+  font-size: var(--wb-t-sm);
+  color: var(--wb-muted);
+  white-space: nowrap;
+}
+
+.wb-strip-items {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.wb-strip-items::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-strip-btn {
+  flex: 0 0 auto;
+  appearance: none;
+  border: 1px solid var(--wb-line-strong);
+  background: var(--wb-surface);
+  color: var(--wb-muted);
+  font-family: var(--wb-sans);
+  font-size: var(--wb-t-sm);
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color 160ms var(--wb-ease), border-color 160ms var(--wb-ease), color 160ms var(--wb-ease);
+}
+
+.wb-strip-btn:hover {
+  background: var(--wb-elev);
+  color: var(--wb-ink);
+}
+
+.wb-strip-btn.is-active {
+  background: var(--wb-elev);
+  border-color: var(--wb-amber);
+  color: var(--wb-ink);
+}
+
+.wb-strip-open {
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+
+.wb-canvas-viewport {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 320px;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--wb-elev);
+  border: 1px solid var(--wb-line);
+  user-select: none;
+  touch-action: none;
+}
+
+.wb-canvas-viewport.is-zoomed {
+  cursor: grab;
+}
+
+.wb-canvas-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.wb-canvas-mover {
+  transform-origin: center center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.wb-canvas-viewport .wb-media-frame {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.wb-canvas-viewport .wb-media-frame.is-natural {
+  width: auto;
+  height: auto;
+  max-width: min(960px, 100%);
+  max-height: 100%;
+}
+
+.wb-canvas-viewport img {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.wb-canvas-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wb-zoom-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-zoom-btn {
+  padding: 4px 10px;
+}
+
+.wb-zoom-readout {
+  font-size: var(--wb-t-sm);
+  color: var(--wb-ink);
+  min-width: 48px;
+  text-align: right;
+  font-weight: 500;
+}
+
+.wb-canvas-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 320px;
+  justify-content: flex-end;
+}
+
+.wb-canvas-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-stage-doc-frame {
+  flex: 1 1 0;
+  min-height: 420px;
+  width: 100%;
+  border: 1px solid var(--wb-line);
+  border-radius: 4px;
+  background: var(--wb-surface);
+}
+
+/* 桌面端舞台工具栏单行紧凑化，避免多行折行挤压画布高度 */
+@media (min-width: 721px) {
+  .wb-stage-top {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding-bottom: 8px;
+  }
+  .wb-stage-top > .wb-seg {
+    flex: 0 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .wb-stage-top > .wb-seg::-webkit-scrollbar {
+    display: none;
+  }
+  .wb-stage-top > .wb-seg .wb-seg-item {
+    padding: 5px 10px;
+  }
+  .wb-stage-tools {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    gap: 8px;
+  }
+  .wb-stage-tools .wb-btn-secondary {
+    padding: 5px 10px;
+  }
+}
+
+/* 桌面端锁死一屏高度与三栏独立滚动，专注画布模式一键铺满宽度 */
+@media (min-width: 1025px) {
+  .wb-app.is-cockpit-mode {
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .wb-app.is-cockpit-mode .wb-cockpit {
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+    overflow: hidden;
+  }
+  .wb-app.is-cockpit-mode .wb-cockpit.is-focus-canvas {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wb-app.is-cockpit-mode .wb-cockpit.is-focus-canvas .wb-pane-left,
+  .wb-app.is-cockpit-mode .wb-cockpit.is-focus-canvas .wb-pane-right {
+    display: none;
+  }
+  .wb-app.is-cockpit-mode .wb-pane-left,
+  .wb-app.is-cockpit-mode .wb-pane-right {
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .wb-app.is-cockpit-mode .wb-pane-stage {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    padding: 12px 18px;
+    gap: 10px;
+  }
+  .wb-app.is-cockpit-mode .wb-stage-top {
+    flex: 0 0 auto;
+    padding-bottom: 10px;
+  }
+  .wb-app.is-cockpit-mode .wb-stage-body {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    justify-content: flex-start;
+    padding: 6px 0;
+  }
+  .wb-app.is-cockpit-mode .wb-stage-body.is-canvas-stage,
+  .wb-app.is-cockpit-mode .wb-stage-body.is-doc-stage {
+    overflow: hidden;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .wb-app.is-cockpit-mode .wb-stage-doc-frame {
+    min-height: 0;
+  }
+  .wb-app.is-cockpit-mode .wb-scrubber {
+    flex: 0 0 auto;
+    padding-top: 10px;
+  }
+}
+
 /* 响应式断点 */
 @media (max-width: 1240px) {
   .wb-cockpit {
@@ -1162,6 +1429,10 @@ pre, code, kbd, samp {
     grid-column: 1 / -1;
     border-left: none;
     border-top: 1px solid var(--wb-line);
+  }
+  .wb-stage-body {
+    min-height: 280px;
+    justify-content: flex-start;
   }
   .wb-triple-frames {
     grid-template-columns: 1fr;
@@ -1591,6 +1862,42 @@ pre, code, kbd, samp {
   min-height: 100dvh;
   background: var(--wb-stage);
   color: var(--wb-ink);
+}
+
+/* 舞台内嵌文稿紧凑模式：去除重复字标与外边距，最大化正文阅读面积 */
+.wb-doc-body.is-embed .wb-doc-brand {
+  display: none;
+}
+
+.wb-doc-body.is-embed .wb-doc-toolbar {
+  padding: 6px 14px;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.wb-doc-body.is-embed .wb-doc-toolbar-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wb-doc-body.is-embed .wb-doc-crumb {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-doc-body.is-embed .wb-doc-toolbar-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.wb-doc-body.is-embed .wb-doc-paper {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  max-width: none;
+  padding: 18px 24px;
 }
 
 .wb-doc-toolbar {

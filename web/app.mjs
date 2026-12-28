@@ -19,7 +19,7 @@ import {
 import { renderCockpit, renderRemoteBlock, bindProbeButton } from './views/cockpit.mjs';
 import { renderLightbox } from './views/lightbox.mjs';
 import { renderSlate } from './views/slate.mjs';
-import { stepVideoByFrame } from './views/inspector.mjs';
+import { stepVideoByFrame, extractGateAttachments } from './views/inspector.mjs';
 
 const PANE_WIDTHS_KEY = 'wb_pane_widths_v1';
 const DEFAULT_LEFT_W = 296;
@@ -447,6 +447,15 @@ function renderActiveView() {
       const current = state.stageMediaOverride;
       state.stageMediaOverride = current?.track ? state.activeDetail.cabinets.videos.find((v) =>
         v.aspect === aspect && v.role === current.role && v.track === current.track) || null : null;
+      const activeGate = Array.isArray(state.activeDetail?.pendingGates) ? state.activeDetail.pendingGates[0] : null;
+      if (activeGate && !state.stageMediaOverride) {
+        const { gateMediaItems } = extractGateAttachments(state.activeDetail, activeGate);
+        const curItem = gateMediaItems[state.gateMediaIdx];
+        if (curItem && (curItem.aspect === '9x16' || curItem.aspect === '16x9')) {
+          const matchIdx = gateMediaItems.findIndex((it) => it.kind === curItem.kind && it.aspect === aspect);
+          if (matchIdx >= 0) state.gateMediaIdx = matchIdx;
+        }
+      }
       state.aspect = aspect;
       renderActiveView();
     },
@@ -565,6 +574,9 @@ async function loadDetail(slug, refresh = false) {
       const nextGateKey = nextGate ? `${slug}:${nextGate.gateId}` : '';
       const hasNewGate = !isSwitch && initialDetailLoaded && Boolean(nextGateKey) && nextGateKey !== lastNotifiedGateKey;
 
+      const activeEl = document.activeElement;
+      const isEditingField = activeEl && ['input', 'textarea', 'select'].includes(activeEl.tagName?.toLowerCase());
+
       if (hasNewGate) {
         const matchedStep = Array.isArray(nextProject?.steps)
           ? nextProject.steps.find((s) => s.gateScope === nextGate.scope)
@@ -572,14 +584,19 @@ async function loadDetail(slug, refresh = false) {
         if (matchedStep) {
           state.activeStepId = matchedStep.id;
         }
+        if (!isEditingField) {
+          state.activeLens = '';
+          state.userPickedLens = false;
+          state.stageMediaOverride = null;
+          state.gateMediaIdx = 0;
+          state.gateDocIdx = 0;
+        }
       }
 
       state.activeDetail = nextProject;
       lastNotifiedGateKey = nextGateKey;
       initialDetailLoaded = true;
 
-      const activeEl = document.activeElement;
-      const isEditingField = activeEl && ['input', 'textarea', 'select'].includes(activeEl.tagName?.toLowerCase());
       renderActiveView();
 
       if (hasNewGate) {

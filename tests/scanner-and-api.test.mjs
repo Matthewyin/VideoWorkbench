@@ -2701,3 +2701,125 @@ test("non-transient 401 error and disabled autoRetryBusy perform zero automatic 
     .filter((a) => a[0] === "agent" && a[1] === "send");
   assert.equal(sends.length, 0, "不得发出任何自动重试消息");
 });
+
+test("re-opened same-scope v2 pendingGate with new signature is not hidden by older v1 APPROVED receipt", async (t) => {
+  const tmp = fixtureDir("wb-resign-scope-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const slug = "demo-resign-flow";
+  const projDir = path.join(travelRoot, "projects", slug);
+  const sid = "orca_session_id:cccc0000-0000-0000-0000-000000000303";
+  const sigV1 = "6e7e699f8ad9cc0d8710e7636e6143a51fc1122a7a51e41df74fa1e6a60682b1";
+  const sigV2 = "aada2329bdb5c6b328fadc182bef670db6a791e9e3e6e3e03f074cc5e946e6c5";
+
+  fs.mkdirSync(path.join(projDir, "render", "group-v2"), { recursive: true });
+  fs.writeFileSync(path.join(projDir, "render", "group-v2", "h.mp4"), "fake-mp4-h", "utf8");
+  fs.writeFileSync(path.join(projDir, "render", "group-v2", "v.mp4"), "fake-mp4-v", "utf8");
+
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug,
+    title: "同Scope二次送审测试",
+    skill: "scenic-history-video",
+    updatedAt: "2026-12-28T18:40:00+08:00",
+    tracks: { main: { status: "needs_user", stage: "Step 3 · 初版组图待确认" } },
+    orca: { mode: "direct", sessionId: sid, chatId: sid.replace("orca_session_id:", "") },
+    pendingGate: {
+      gateId: "demo-flow-group-v1",
+      kind: "engine_approval",
+      scope: "flow-group",
+      title: "确认初版组图吗？",
+      signature: sigV1,
+      canonicalApproveText: "同意按此版继续",
+    },
+  });
+
+  const stateFile = path.join(binDir, "stub-state.json");
+  writeJson(stateFile, { reads: {} });
+  const { stubPath } = createProgrammableOrcaStub(binDir, stateFile);
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    runtimePollMs: 0,
+    statePollMs: 0,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. 首次签批 v1：落盘 reviews/flow-group-user.json (sigV1) 并清空 pendingGate
+  const approveV1 = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { action: "approve", scope: "flow-group", signature: sigV1, note: "把成年女儿改成四岁小女孩" },
+  });
+  assert.equal(approveV1.status, 200, JSON.stringify(approveV1.json));
+
+  const afterV1 = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
+  assert.equal(afterV1.json.project.pendingGates.length, 0);
+
+  // 2. 主控完成返修后在同一个 scope="flow-group" 下挂出新版签名 sigV2 的 pendingGate
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug,
+    title: "同Scope二次送审测试",
+    skill: "scenic-history-video",
+    updatedAt: "2026-12-28T19:17:21+08:00",
+    tracks: { main: { status: "needs_user", stage: "Step 3 · 四岁女孩新版九图独审通过，待确认横竖取景" } },
+    orca: { mode: "direct", sessionId: sid, chatId: sid.replace("orca_session_id:", "") },
+    pendingGate: {
+      gateId: "demo-flow-group-v2",
+      kind: "engine_approval",
+      scope: "flow-group",
+      title: "采用四岁女孩版首图和双幅取景制作动态镜头吗？",
+      signature: sigV2,
+      canonicalApproveText: "同意按此版继续",
+      artifacts: ["render/group-v2/h.mp4", "render/group-v2/v.mp4"],
+    },
+  });
+
+  const detailV2 = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
+  assert.equal(detailV2.json.project.status, "needs_user");
+  assert.equal(detailV2.json.project.pendingGates.length, 1, "新版签名门禁绝不能被旧版同 scope 回执隐藏");
+  assert.equal(detailV2.json.project.pendingGates[0].gateId, "demo-flow-group-v2");
+  assert.equal(detailV2.json.project.pendingGates[0].signature, sigV2);
+  const step3 = detailV2.json.project.steps.find((s) => s.id === "step3_samples");
+  assert.equal(step3?.status, "needs_user");
+  assert.equal(step3?.gateScope, "flow-group");
+
+  const listV2 = await httpRequest(`${baseUrl}/api/projects?refresh=1`);
+  const summaryV2 = listV2.json.projects.find((p) => p.slug === slug);
+  assert.equal(summaryV2?.status, "needs_user");
+  assert.equal(summaryV2?.pendingGatesCount, 1);
+
+  // 3. 用户对 v2 新版门禁再次拍板通过，应原子替换回执为 sigV2 并在 DECISIONS.md 记录替代旧编号
+  const approveV2 = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { action: "approve", scope: "flow-group", signature: sigV2 },
+  });
+  assert.equal(approveV2.status, 200, JSON.stringify(approveV2.json));
+
+  const reviewDisk = JSON.parse(fs.readFileSync(path.join(projDir, "reviews", "flow-group-user.json"), "utf8"));
+  assert.equal(reviewDisk.signature, sigV2);
+  assert.match(fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8"), /替代旧编号/);
+
+  const afterV2 = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
+  assert.equal(afterV2.json.project.pendingGates.length, 0);
+});

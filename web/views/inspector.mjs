@@ -511,7 +511,16 @@ function renderSheetStepView(project, activeStep) {
   `;
 }
 
-function extractGateAttachments(project, activeGate) {
+function inferArtifactAspect(relPath = '') {
+  const p = String(relPath || '').trim();
+  if (!p) return null;
+  if (/(?:^|[/_-])(16x9|16-9|1920x1080|h|h-check|land|landscape)\.[a-z0-9]+$/i.test(p)) return '16x9';
+  if (/(?:^|[/_-])(9x16|9-16|1080x1920|v|v-check|port|portrait)\.[a-z0-9]+$/i.test(p)) return '9x16';
+  if (/(?:^|[/_-])(3x4|3-4)\.[a-z0-9]+$/i.test(p)) return '3x4';
+  return null;
+}
+
+export function extractGateAttachments(project, activeGate) {
   const rawList = Array.isArray(activeGate?.artifacts) ? activeGate.artifacts : [];
   const gateMediaItems = [];
   const gateDocItems = [];
@@ -524,6 +533,7 @@ function extractGateAttachments(project, activeGate) {
             relPath: String(a.relPath || a.path || '').replace(/\\/g, '/').trim(),
             label: String(a.label || a.relPath || a.path || '').trim(),
             url: a.url || '',
+            aspect: a.aspect || null,
           }
         : null);
     if (!obj || !obj.relPath || obj.relPath.startsWith('/') || obj.relPath.split('/').includes('..')) continue;
@@ -533,8 +543,11 @@ function extractGateAttachments(project, activeGate) {
     } else if (isMediaPath(obj.relPath)) {
       const url = obj.url || mediaUrlFor({ root: obj.root, relPath: obj.relPath }, project?.slug);
       if (!url) continue;
+      const aspect = obj.aspect || inferArtifactAspect(obj.relPath);
       gateMediaItems.push({
         ...obj,
+        aspect,
+        raw: { ...obj, aspect },
         shortLabel: baseName,
         url,
         kind: isVideoUrl(url) ? 'video' : (isAudioUrl(url) ? 'audio' : 'image'),
@@ -593,18 +606,19 @@ export function renderInspector(container, project, activeStep, uiState, callbac
 
   let media = baseMedia;
   let lens = normalizeLens(uiState.activeLens || activeStep?.defaultLens || 'single');
+  const isGatedActiveStep = Boolean(activeGate && activeStep?.gateScope === activeGate.scope);
 
-  // 无成片视频阶段且用户未手动切透镜时，按门禁附件与既有素材智能填充舞台
-  if (!uiState.userPickedLens && !uiState.stageMediaOverride && !baseMedia) {
+  // 当前工序有待拍板门禁附件（或尚无成片视频）且用户未手动切透镜时，优先聚焦本门禁待审附件
+  if (!uiState.userPickedLens && !uiState.stageMediaOverride && (isGatedActiveStep || !baseMedia)) {
     if (gateMediaItems.length > 0) {
       const idx = Math.max(0, Math.min(gateMediaItems.length - 1, Number(uiState.gateMediaIdx) || 0));
       media = gateMediaItems[idx];
       lens = 'single';
-    } else if (gateDocItems.length > 0) {
+    } else if (!baseMedia && gateDocItems.length > 0) {
       lens = 'gateDoc';
-    } else if (project?.ttsCompliance?.segments?.length > 0) {
+    } else if (!baseMedia && project?.ttsCompliance?.segments?.length > 0) {
       lens = 'tts';
-    } else if (project?.cabinets?.archivalPhotos?.length > 0) {
+    } else if (!baseMedia && project?.cabinets?.archivalPhotos?.length > 0) {
       const p = project.cabinets.archivalPhotos[0];
       const url = mediaUrlFor(p, project?.slug);
       if (url) {
@@ -620,6 +634,9 @@ export function renderInspector(container, project, activeStep, uiState, callbac
       }
     }
   }
+
+  const mediaAspect = media?.raw?.aspect || media?.aspect || uiState.aspect;
+  const mediaIsLandscape = mediaAspect === '16x9' ? true : (mediaAspect === '9x16' ? false : isLandscape);
 
   const activeDocIdx = Math.max(0, Math.min(Math.max(0, gateDocItems.length - 1), Number(uiState.gateDocIdx) || 0));
 
@@ -738,12 +755,12 @@ export function renderInspector(container, project, activeStep, uiState, callbac
       </div>
     `;
   } else if (isCanvasMode) {
-    // 自适应撑满视口 + 缩放平移画布（SVG 标尺随画面 1:1 严格同步变换）
-    const frameClass = media?.raw?.aspect === '3x4'
+    // 自适应撑满视口 + 缩放平移画布（SVG 标尺按当前媒体真实画幅 1:1 严格同步变换）
+    const frameClass = mediaAspect === '3x4'
       ? 'is-3x4'
       : (media.isReferenceAsset && media.kind === 'image' && !showRuler)
         ? 'is-natural'
-        : (isLandscape ? 'is-16x9' : 'is-9x16');
+        : (mediaIsLandscape ? 'is-16x9' : 'is-9x16');
     const inner = media.kind === 'video'
       ? `<video id="stageVideo" src="${escapeHtml(media.url)}" ${showRuler ? '' : 'controls'} preload="metadata" playsinline></video>`
       : `<img id="stageImage" src="${escapeHtml(media.url)}" alt="${escapeHtml(media.label)}" draggable="false">`;
@@ -752,7 +769,7 @@ export function renderInspector(container, project, activeStep, uiState, callbac
         <div class="wb-canvas-mover" id="canvasMover" style="transform:translate3d(${currentPanX}px, ${currentPanY}px, 0) scale(${currentZoom});">
           <div class="wb-media-frame ${frameClass}" id="canvasMediaFrame">
             ${inner}
-            ${showRuler && frameClass !== 'is-3x4' ? buildSweetRulerSvg(project, isLandscape, uiState.aspect) : ''}
+            ${showRuler && frameClass !== 'is-3x4' ? buildSweetRulerSvg(project, mediaIsLandscape, mediaAspect) : ''}
           </div>
         </div>
       </div>
@@ -845,7 +862,7 @@ export function renderInspector(container, project, activeStep, uiState, callbac
         <button type="button" class="wb-btn-secondary" id="stepNextBtn" title="快捷键 →">下一帧</button>
         <input type="range" class="wb-range" id="videoScrubber" min="0" max="1000" value="0" aria-label="逐帧时间轴">
         <span class="wb-subtext" id="frameCounter">F0 · 00:00.00 (${fps} fps)</span>
-      ` : `<span class="wb-subtext">${isDocStageMode ? '门禁文稿内嵌阅读' : `当前画布 ${media?.raw?.aspect === '3x4' ? '3:4' : isLandscape ? '1920×1080' : '1080×1920'} · ${fps} fps`}</span>`}
+      ` : `<span class="wb-subtext">${isDocStageMode ? '门禁文稿内嵌阅读' : `当前画布 ${mediaAspect === '3x4' ? '3:4' : mediaIsLandscape ? '1920×1080' : '1080×1920'} · ${fps} fps`}</span>`}
       ${remotePullHtml}
     </div>
   `;
@@ -866,7 +883,7 @@ export function renderInspector(container, project, activeStep, uiState, callbac
       const idx = Number(btn.dataset.gateMediaIdx);
       const item = gateMediaItems[idx];
       if (!item) return;
-      if (baseMedia) {
+      if (baseMedia && !isGatedActiveStep) {
         callbacks.onPreviewMedia({ ...item, isReferenceAsset: true });
       } else {
         callbacks.onSelectGateMedia?.(idx);
@@ -898,8 +915,8 @@ export function renderInspector(container, project, activeStep, uiState, callbac
         if (vw < 40 || vh < 40) return;
         const availW = Math.max(120, vw - 24);
         const availH = Math.max(120, vh - 24);
-        let ratio = isLandscape ? (16 / 9) : (9 / 16);
-        if (media?.raw?.aspect === '3x4') {
+        let ratio = mediaIsLandscape ? (16 / 9) : (9 / 16);
+        if (mediaAspect === '3x4') {
           ratio = 3 / 4;
         } else if (media.isReferenceAsset && media.kind === 'image' && !showRuler && stageImg?.naturalWidth > 0 && stageImg?.naturalHeight > 0) {
           ratio = stageImg.naturalWidth / stageImg.naturalHeight;

@@ -1,5 +1,6 @@
 import { landscapeSafe } from "../web/matrix.mjs";
 import { normalizeSignScope } from "./gate-signer.mjs";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
@@ -925,14 +926,59 @@ function parseReviewScopes(projectDir) {
   if (!fs.existsSync(reviewsDir)) return scopes;
   for (const e of safeReaddir(reviewsDir)) {
     if (!e.isFile() || !e.name.endsWith(".json")) continue;
-    const data = safeReadJson(path.join(reviewsDir, e.name));
+    const fullPath = path.join(reviewsDir, e.name);
+    const data = safeReadJson(fullPath);
     if (!data) continue;
+    const st = safeStat(fullPath);
     const scope = data.scope || e.name.replace(/-(user|independent)\.json$/, "");
     const role = data.role || (e.name.includes("-user.") ? "user" : e.name.includes("-independent.") ? "independent" : "other");
     if (!scopes[scope]) scopes[scope] = {};
-    scopes[scope][role] = { ...data, file: `reviews/${e.name}` };
+    scopes[scope][role] = { ...data, file: `reviews/${e.name}`, mtimeMs: st?.mtimeMs || 0 };
   }
   return scopes;
+}
+
+// 与 scripts/wb_sign.py key([slug, signScope, inputsJson]) 对齐的无显式签名门禁兜底摘要
+function computeFallbackGateSignature(slug, signScope, pg) {
+  const sortedInputs = {
+    gateId: pg.gateId || pg.scope,
+    kind: pg.kind || "general_confirm",
+    scope: pg.scope,
+    title: pg.title || "",
+  };
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([slug, signScope, sortedInputs]), "utf8")
+    .digest("hex");
+}
+
+function isPendingGateApprovedOnDisk({ pg, reviewScopes, wbState, slug }) {
+  const normalizedScope = normalizeSignScope(pg.scope);
+  const candidates = [reviewScopes[pg.scope]?.user, reviewScopes[normalizedScope]?.user].filter(Boolean);
+  if (candidates.length === 0) return false;
+
+  const pgSig = String(pg.signature || "").trim();
+  if (pgSig) {
+    return candidates.some((rev) => rev.decision === "APPROVED" && rev.signature === pgSig);
+  }
+
+  const fallbackSig = computeFallbackGateSignature(slug, normalizedScope, pg);
+  const parsedUpdated = wbState?.updatedAt ? Date.parse(wbState.updatedAt) : NaN;
+  const stateMs = Number.isFinite(parsedUpdated) ? parsedUpdated : 0;
+
+  return candidates.some((rev) => {
+    if (rev.decision !== "APPROVED") return false;
+    if (rev.signature && rev.signature === fallbackSig) return true;
+    // 若 state.json 在旧回执落盘之后又写入了新门禁，则旧无签名回执已过期
+    if (stateMs > 0 && rev.mtimeMs > 0 && stateMs > rev.mtimeMs + 1000) return false;
+    return true;
+  });
+}
+
+function isChunkUserApproved(chunk, reviewScopes) {
+  const rev = reviewScopes[chunk?.id]?.user;
+  if (rev?.decision !== "APPROVED") return false;
+  return !chunk?.signature || !rev?.signature || rev.signature === chunk.signature;
 }
 
 function mergeNonNull(base = {}, override = {}) {
@@ -992,7 +1038,7 @@ export function matchSpineStepId(skill, scopeOrStage) {
   if (/^step\s*[-_.]?\s*1\s*[-_.]?\s*5|^step\s*[-_.]?\s*1|route/.test(s)) return "step1";
   if (/provider/.test(s)) return "phase0";
   if (/^step\s*[-_.]?\s*2|narration|script|voice|tts/.test(s)) return "step2_voice";
-  if (/^step\s*[-_.]?\s*3|sample|visual|\b3d\b|3d[-_]|map/.test(s)) return "step3_samples";
+  if (/^step\s*[-_.]?\s*3|sample|visual|\b3d\b|3d[-_]|map|g?flow/.test(s)) return "step3_samples";
   if (/^step\s*[-_.]?\s*4|^c\d+|chunk/.test(s)) return "step4_chunks";
   if (/^step\s*[-_.]?\s*5|music|master/.test(s)) return "step5_master";
   if (/^step\s*[-_.]?\s*6|title|cover/.test(s)) return "step6_cover";
@@ -1002,7 +1048,7 @@ export function matchSpineStepId(skill, scopeOrStage) {
 
 function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScopes, archivalExists, minitoolInfo, wechatSticker, hasMasterVideo, ttsCompliance, wbState, pendingGates = [] }) {
   const chunks = Array.isArray(renderManifest?.chunks) ? renderManifest.chunks : [];
-  const allChunksApproved = chunks.length > 0 && chunks.every((c) => reviewScopes[c.id]?.user?.decision === "APPROVED");
+  const allChunksApproved = chunks.length > 0 && chunks.every((c) => isChunkUserApproved(c, reviewScopes));
   const hasVoiceApproved = reviewScopes.voice?.user?.decision === "APPROVED";
   const hasTitleApproved = reviewScopes.title?.user?.decision === "APPROVED";
   const hasCoverApproved = Object.keys(reviewScopes).some((k) => k.startsWith("cover-") && reviewScopes[k]?.user?.decision === "APPROVED");
@@ -1021,7 +1067,7 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
       reviewEvidence: reviewScopes[s.gateScope] || null,
       primaryMedia: null,
       compareMedia: null,
-      details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: reviewScopes[c.id]?.user?.decision === "APPROVED" ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
+      details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: isChunkUserApproved(c, reviewScopes) ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
     }));
 
     // 若没有任何工序精确命中 primaryPending.scope，则按细粒度阶段归属映射到对应工序并对齐 gateScope
@@ -1101,7 +1147,7 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
     { id: "step1", group: "spine", label: "Step 1 · 史实考证与图源快筛", status: renderManifest || hasMasterVideo ? "done" : "pending", gateScope: "step1", defaultLens: "frame" },
     { id: "step2_voice", group: "spine", label: "Step 2 · 口播写稿与 TTS 锁轴", status: hasVoiceApproved ? "done" : ttsCompliance.segments.length > 0 ? (pendingScope === "voice" && !readOnlyLegacy ? "needs_user" : "running") : "pending", gateScope: "voice", defaultLens: "tts" },
     { id: "step3_samples", group: "spine", label: "Step 3 · 地图/净图/3D 与样张拍板", status: hasSampleApproved ? "done" : chunks.length > 0 ? "running" : "pending", gateScope: "samples", defaultLens: "compare" },
-    { id: "step4_chunks", group: "spine", label: "Step 4 · C01..Cn 逐章渲染与拍板", status: allChunksApproved ? "done" : chunks.some((c) => c.id === pendingScope) && !readOnlyLegacy ? "needs_user" : chunks.length > 0 ? "running" : "pending", gateScope: chunks.find((c) => reviewScopes[c.id]?.user?.decision !== "APPROVED")?.id || "C01", defaultLens: "ruler" },
+    { id: "step4_chunks", group: "spine", label: "Step 4 · C01..Cn 逐章渲染与拍板", status: allChunksApproved ? "done" : chunks.some((c) => c.id === pendingScope) && !readOnlyLegacy ? "needs_user" : chunks.length > 0 ? "running" : "pending", gateScope: chunks.find((c) => !isChunkUserApproved(c, reviewScopes))?.id || "C01", defaultLens: "ruler" },
     { id: "step5_master", group: "spine", label: "Step 5 · 无损总装与配乐终审", status: hasMasterVideo ? "done" : "pending", gateScope: "music-0", defaultLens: "ruler" },
     { id: "step55_archival", group: "branch", label: "Step 5.5 · 独立老照片短片", status: archivalExists ? "running" : "pending", gateScope: "archival-selection", defaultLens: "compare" },
     { id: "wechat_photos", group: "branch", label: "轨道2 · 公众号老照片贴图", status: wechatSticker.draftStatus === "draft_saved" ? "done" : wechatSticker.images.length > 0 ? "running" : "pending", gateScope: "wechat-photos", defaultLens: "sticker" },
@@ -1115,11 +1161,8 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
   const gates = [];
   if (wbState?.pendingGate && wbState.pendingGate.scope) {
     const pg = wbState.pendingGate;
-    // 真相源优先：若磁盘 reviews/<scope>-user.json（含归一化单圆点 scope）已 APPROVED，则不再挂起
-    const normalizedScope = normalizeSignScope(pg.scope);
-    const alreadyApproved =
-      reviewScopes[pg.scope]?.user?.decision === "APPROVED" ||
-      reviewScopes[normalizedScope]?.user?.decision === "APPROVED";
+    // 真相源优先：仅当磁盘 reviews/<scope>-user.json 的 APPROVED 回执与当前门禁 signature 一致时才视为已签批，防止同 scope 二次送审被旧版回执隐藏
+    const alreadyApproved = isPendingGateApprovedOnDisk({ pg, reviewScopes, wbState, slug });
     if (!alreadyApproved) {
       gates.push({
         gateId: pg.gateId || `gate-${slug}-${pg.scope}`,
@@ -1139,10 +1182,10 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
       });
     }
   } else if (!readOnlyLegacy && renderManifest && Array.isArray(renderManifest.chunks)) {
-    // 若无 wbState.pendingGate，但存在工程/独立审已过而用户未签的分段，自动 surfacing
+    // 若无 wbState.pendingGate，但存在工程/独立审已过而用户未签（或重渲后签名更新未重签）的分段，自动 surfacing
     for (const c of renderManifest.chunks) {
       const indOk = reviewScopes[c.id]?.independent?.decision === "APPROVED" || reviewScopes[c.id]?.independent?.decision === "PASS";
-      const userOk = reviewScopes[c.id]?.user?.decision === "APPROVED";
+      const userOk = isChunkUserApproved(c, reviewScopes);
       // 打回后尚未重渲产生新签名的分段不再自动浮现为待拍板门禁
       const rej = wbState?.rejectedScopes?.[c.id];
       if (rej && (rej.signature || null) === (c.signature || null)) continue;

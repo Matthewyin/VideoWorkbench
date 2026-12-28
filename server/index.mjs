@@ -15,7 +15,7 @@ import {
   OPEN_LOCAL_ALLOWED_EXT_RE,
   renderDocPageHtml,
 } from "./doc-viewer.mjs";
-import { createGateSigner } from "./gate-signer.mjs";
+import { createGateSigner, normalizeSignScope } from "./gate-signer.mjs";
 import {
   buildLanEndpoints,
   createLanAuthManager,
@@ -1023,9 +1023,41 @@ export function createWorkbenchServer({
         const sessionId = proj.orca?.sessionId || null;
 
         if (action === "approve") {
-          const phrase = decisionText || gateSigner.canonicalApproveTextForScope(scope);
+          const matchedGate = (proj.pendingGates || []).find((g) => g.scope === scope) || null;
+          const signScope = normalizeSignScope(scope);
+          const enginePhrase = gateSigner.canonicalApproveTextForScope(signScope);
+          const rawDecision = String(decisionText || matchedGate?.canonicalApproveText || "").trim();
+          const displayPhrase = rawDecision || enginePhrase;
           const cleanNote = String(note || "").trim();
-          const sessionMsg = cleanNote ? `【自定义确认 · ${scope}】${cleanNote}` : phrase;
+          const sessionMsg = cleanNote ? `【自定义确认 · ${scope}】${cleanNote}` : displayPhrase;
+          const signNote = cleanNote
+            ? (displayPhrase !== enginePhrase ? `${displayPhrase}；补充说明：${cleanNote}` : cleanNote)
+            : (displayPhrase !== enginePhrase ? displayPhrase : "");
+
+          const effectiveSignature = signature || matchedGate?.signature || null;
+          let effectiveInputsJson = inputsJson !== undefined && inputsJson !== null ? inputsJson : null;
+          if (!effectiveSignature && effectiveInputsJson === null && !/^C[0-9]+$/.test(signScope)) {
+            effectiveInputsJson = {
+              gateId: matchedGate?.gateId || scope,
+              scope,
+              title: matchedGate?.title || "",
+              kind: matchedGate?.kind || "general_confirm",
+            };
+          }
+
+          // 先做零写入只读预检，拦截非法 scope / signature / 缺失分段文件，避免报错时误唤醒 Orca 会话
+          const preRes = await gateSigner.computeSignature({
+            projectDir,
+            slug,
+            scope: signScope,
+            inputsJson: effectiveInputsJson,
+            signature: effectiveSignature,
+          });
+          if (!preRes.ok) {
+            logServerError(req, pathname, 400, slug, preRes.error || "sign_precheck_failed");
+            return sendJson(res, 400, { ok: false, error: preRes.error || "sign_precheck_failed", detail: preRes });
+          }
+
           let refId = null;
           if (sessionId) {
             const sendRes = await orcaBridge.sendMessage(sessionId, sessionMsg);
@@ -1042,13 +1074,13 @@ export function createWorkbenchServer({
           const signRes = await gateSigner.sign({
             projectDir,
             slug,
-            scope,
+            scope: signScope,
             ref: refId,
             role: "user",
-            decisionText: phrase,
-            inputsJson,
-            signature,
-            note: cleanNote,
+            decisionText: enginePhrase,
+            inputsJson: effectiveInputsJson,
+            signature: effectiveSignature,
+            note: signNote,
           });
           if (!signRes.ok) {
             logServerError(req, pathname, 400, slug, signRes.error || "sign_failed");
@@ -1059,8 +1091,10 @@ export function createWorkbenchServer({
             await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
             await gateSigner.recordEvent(projectDir, "gate_approved", {
               scope,
+              ...(signScope !== scope ? { signScope } : {}),
               ref: refId,
-              decisionText: phrase,
+              decisionText: enginePhrase,
+              ...(displayPhrase !== enginePhrase ? { displayPhrase } : {}),
               ...(cleanNote ? { note: cleanNote, sessionMessage: sessionMsg } : {}),
             });
           }

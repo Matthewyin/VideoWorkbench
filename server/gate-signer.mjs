@@ -6,6 +6,13 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 /**
+ * 将小节号/版本号中的安全单圆点（如 step3.0-flow）归一化为下划线，严格保留 ..、前导点、空格、斜杠交由 wb_sign.py 拒绝。
+ */
+export function normalizeSignScope(scope = "") {
+  return String(scope || "").replace(/(?<=[A-Za-z0-9])\.(?=[A-Za-z0-9])/g, "_");
+}
+
+/**
  * 与 CONTRACT.md 1.2 及 scenic-history-video/scripts/engine/common.py 对齐的默认规范同意句。
  */
 export function canonicalApproveTextForScope(scope = "") {
@@ -60,6 +67,16 @@ export function createGateSigner({ repoRoot, pythonBin = process.env.WORKBENCH_P
   return {
     canonicalApproveTextForScope,
     generateLocalReceiptRef,
+
+    async computeSignature({ projectDir, scope, slug, inputsJson, signature }) {
+      const args = ["compute-signature", "--project", projectDir, "--scope", scope];
+      if (slug) args.push("--slug", slug);
+      if (signature) args.push("--signature", signature);
+      else if (inputsJson !== undefined && inputsJson !== null) {
+        args.push("--inputs-json", typeof inputsJson === "string" ? inputsJson : JSON.stringify(inputsJson));
+      }
+      return runPython(signScript, args);
+    },
 
     async sign({ projectDir, scope, ref, slug, role = "user", decisionText, inputsJson, signature, note }) {
       const args = ["sign", "--project", projectDir, "--scope", scope, "--ref", ref, "--role", role];

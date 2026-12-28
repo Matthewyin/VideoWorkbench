@@ -2014,3 +2014,199 @@ test("细粒度门禁 scope 准确映射主轴工序高亮并升级前置工序�
     assert.equal(r.headers["cache-control"], "no-cache", `expected no-cache for ${asset}`);
   }
 });
+
+test("自定义长句 canonicalApproveText 落签分离、无 signature 普通门禁兜底与预检失败不误唤醒 Orca", async (t) => {
+  const tmp = fixtureDir("wb-approve-precheck-");
+  const travelRoot = path.join(tmp, "travel");
+  const projDir = path.join(travelRoot, "projects", "demo-gflow-approve");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+  const sessionId = "orca_session_id:44444444-5555-6666-7777-888888888888";
+  const longApproveText = "同意本片隔离适配 gflow 0.123.0、查重建空项目及核额，不生成不扣点";
+
+  writeJson(path.join(projDir, "scenic.json"), { slug: "demo-gflow-approve" });
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-gflow-approve",
+    title: "自定义长句批准回归测试",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "44444444-5555-6666-7777-888888888888" },
+    pendingGate: {
+      gateId: "gate-step3-flow-prep",
+      kind: "general_confirm",
+      scope: "step3-flow-prep-v1",
+      title: "Step 3 · Flow 准备待授权",
+      canonicalApproveText: longApproveText,
+    },
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const readSendCalls = () => {
+    if (!fs.existsSync(logFile)) return [];
+    return fs.readFileSync(logFile, "utf8").trim().split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line).args)
+      .filter((args) => args[0] === "agent" && args[1] === "send");
+  };
+
+  // 场景 3（优先执行以便断言发消息前零调用）：预检失败时不误发 Orca 消息
+  const badSigRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { scope: "step3-flow-prep-v1", action: "approve", signature: "not-hex", decisionText: longApproveText },
+  });
+  assert.equal(badSigRes.status, 400);
+  assert.equal(badSigRes.json.ok, false);
+  assert.equal(readSendCalls().length, 0, "非法 signature 预检失败不得调用 agent send");
+
+  const missingChunkRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { scope: "C01", action: "approve" },
+  });
+  assert.equal(missingChunkRes.status, 400);
+  assert.equal(missingChunkRes.json.ok, false);
+  assert.equal(readSendCalls().length, 0, "C01 分段文件缺失预检失败不得调用 agent send");
+
+  // 场景 1：自定义长句 canonicalApproveText 留空提交（且无预置 signature）
+  const okLongRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+    method: "POST",
+    headers,
+    json: {
+      scope: "step3-flow-prep-v1",
+      action: "approve",
+      decisionText: longApproveText,
+      note: "",
+    },
+  });
+  assert.equal(okLongRes.status, 200, JSON.stringify(okLongRes.json));
+  assert.equal(okLongRes.json.receipt.sentToSession, true);
+
+  const mdLong = fs.readFileSync(path.join(projDir, "reviews", "step3-flow-prep-v1-user.md"), "utf8");
+  assert.match(mdLong, /^同意按此版继续\r?\n/);
+
+  const verifyLong = JSON.parse(execFileSync(
+    process.env.WORKBENCH_PYTHON_BIN || "python3",
+    [
+      path.resolve("scripts/wb_sign.py"),
+      "verify",
+      "--project",
+      projDir,
+      "--scope",
+      "step3-flow-prep-v1",
+      "--role",
+      "user",
+      "--signature",
+      okLongRes.json.receipt.signature,
+    ],
+    { encoding: "utf8", env: { ...process.env, PYTHONUTF8: "1" } },
+  ));
+  assert.equal(verifyLong.ok, true);
+
+  const decisions = fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8");
+  assert.ok(decisions.includes(longApproveText), "DECISIONS.md 应完整记录自定义业务授权句");
+
+  const sendsAfterLong = readSendCalls();
+  assert.equal(sendsAfterLong.length, 1);
+  assert.equal(sendsAfterLong[0][3], longApproveText, "Orca 会话应收到完整业务授权句");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, null);
+
+  // 场景 2：无 signature 的普通 general_confirm 门禁留空提交，自动确定性 inputsJson 兜底
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-gflow-approve",
+    title: "自定义长句批准回归测试",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "44444444-5555-6666-7777-888888888888" },
+    pendingGate: {
+      gateId: "gate-general-nosig",
+      kind: "general_confirm",
+      scope: "step2-general-confirm",
+      title: "Step 2 · 普通确认门禁",
+    },
+  });
+
+  const okNoSigRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { scope: "step2-general-confirm", action: "approve", note: "" },
+  });
+  assert.equal(okNoSigRes.status, 200, JSON.stringify(okNoSigRes.json));
+  assert.equal(okNoSigRes.json.receipt.ok, true);
+  assert.match(fs.readFileSync(path.join(projDir, "reviews", "step2-general-confirm-user.md"), "utf8"), /^同意按此版继续\r?\n/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).pendingGate, null);
+  const sendsAfterNoSig = readSendCalls();
+  assert.equal(sendsAfterNoSig.length, 2);
+  assert.equal(sendsAfterNoSig[1][3], "同意按此版继续");
+
+  // 场景 4：非法 scope（路径穿越 ../evil、含空格 bad scope）仍严格返回 400 且不唤醒 Orca
+  for (const illegalScope of ["../evil", "bad scope"]) {
+    const illegalRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+      method: "POST",
+      headers,
+      json: { scope: illegalScope, action: "approve", note: "" },
+    });
+    assert.equal(illegalRes.status, 400, `illegal scope ${illegalScope} should return 400`);
+    assert.equal(illegalRes.json.ok, false);
+  }
+  assert.equal(readSendCalls().length, 2, "非法 scope 预检失败不得调用 agent send");
+
+  // 场景 5：小节号单圆点 scope（如 step3.0-flow）安全归一化为 step3_0-flow 落签，且刷新后不再挂起门禁
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-gflow-approve",
+    title: "自定义长句批准回归测试",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "44444444-5555-6666-7777-888888888888" },
+    pendingGate: {
+      gateId: "gate-step3-0-flow",
+      kind: "general_confirm",
+      scope: "step3.0-flow",
+      title: "Step 3.0 · Flow 门禁",
+    },
+  });
+  const okDotRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { scope: "step3.0-flow", action: "approve", note: "" },
+  });
+  assert.equal(okDotRes.status, 200, JSON.stringify(okDotRes.json));
+  assert.equal(fs.existsSync(path.join(projDir, "reviews", "step3_0-flow-user.json")), true);
+  assert.equal(readSendCalls().length, 3);
+
+  // 模拟 state.json 仍残留旧 pendingGate 时，scanner 通过归一化 scope 识别已批准并抑制重复挂起
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-gflow-approve",
+    title: "自定义长句批准回归测试",
+    skill: "scenic-history-video",
+    orca: { pmSessionId: sessionId, pmChatId: "44444444-5555-6666-7777-888888888888" },
+    pendingGate: {
+      gateId: "gate-step3-0-flow",
+      kind: "general_confirm",
+      scope: "step3.0-flow",
+      title: "Step 3.0 · Flow 门禁",
+    },
+  });
+  const refreshedAfterDot = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve?refresh=1`);
+  assert.equal(refreshedAfterDot.status, 200);
+  assert.equal(refreshedAfterDot.json.project.pendingGates.length, 0, "刷新后归一化已签门禁不得再次挂起");
+});

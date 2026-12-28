@@ -1,4 +1,5 @@
 import { landscapeSafe } from "../web/matrix.mjs";
+import { normalizeSignScope } from "./gate-signer.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
@@ -1114,8 +1115,11 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
   const gates = [];
   if (wbState?.pendingGate && wbState.pendingGate.scope) {
     const pg = wbState.pendingGate;
-    // 真相源优先：若磁盘 reviews/<scope>-user.json 已 APPROVED，则不再挂起
-    const alreadyApproved = reviewScopes[pg.scope]?.user?.decision === "APPROVED";
+    // 真相源优先：若磁盘 reviews/<scope>-user.json（含归一化单圆点 scope）已 APPROVED，则不再挂起
+    const normalizedScope = normalizeSignScope(pg.scope);
+    const alreadyApproved =
+      reviewScopes[pg.scope]?.user?.decision === "APPROVED" ||
+      reviewScopes[normalizedScope]?.user?.decision === "APPROVED";
     if (!alreadyApproved) {
       gates.push({
         gateId: pg.gateId || `gate-${slug}-${pg.scope}`,

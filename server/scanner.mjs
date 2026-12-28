@@ -956,6 +956,49 @@ function buildDesignTokens(tplKey, templates, rawTokens = null) {
   };
 }
 
+// 将细粒度带版本的门禁 scope 或 tracks.main.stage 稳健归属到主轴/支线工序 ID
+export function matchSpineStepId(skill, scopeOrStage) {
+  const s = String(scopeOrStage || "").trim().toLowerCase();
+  if (!s) return null;
+
+  if (skill === "cooking-process-video") {
+    if (/minitool|^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65/.test(s)) return "minitool";
+    if (/(^|[-_.:/])(gate\s*1|plan|route|budget|phase\s*0|step\s*0|step\s*1)/.test(s)) return "gate1_plan";
+    if (/(^|[-_.:/])(gate\s*2|animatic|storyboard|comp|voice|narration|step\s*2)/.test(s)) return "gate2_animatic";
+    if (/(^|[-_.:/])(gate\s*3|hero|sample|trial|step\s*3)/.test(s)) return "gate3_hero";
+    if (/(^|[-_.:/])(gate\s*4|final|master|cover|title|step\s*4|step\s*5|step\s*6)/.test(s)) return "gate4_final";
+    return null;
+  }
+
+  if (skill === "artifact-teardown-video") {
+    if (/^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65|minitool/.test(s)) return "step65_minitool";
+    if (/^phase\s*[-_.]?\s*0/.test(s)) return "phase0";
+    if (/^step\s*[-_.]?\s*1/.test(s) || /research|dimension|route/.test(s)) return "step1";
+    if (/provider/.test(s)) return "phase0";
+    if (/^step\s*[-_.]?\s*2/.test(s) || /model[-_]?3d|3d[-_]?model/.test(s)) return "step2_3d";
+    if (/^step\s*[-_.]?\s*3/.test(s) || /preview|animatic|keyframe|sample/.test(s)) return "step3_pre";
+    if (/^step\s*[-_.]?\s*4/.test(s) || /render|chunk/.test(s)) return "step4_render";
+    if (/^step\s*[-_.]?\s*5/.test(s) || /final|master|seam|music/.test(s)) return "step5_master";
+    if (/^step\s*[-_.]?\s*6|cover|title/.test(s)) return "step6_cover";
+    return null;
+  }
+
+  // scenic-history-video 五轨模型（先匹配 5.5 / 6.5 再匹配 5 / 6）
+  if (/^step\s*[-_.]?\s*5\s*[-_.]?\s*5|^step55|archival/.test(s)) return "step55_archival";
+  if (/^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65|minitool/.test(s)) return "step65_minitool";
+  if (/wechat[-_]?photo|sticker|newspic/.test(s)) return "wechat_photos";
+  if (/^phase\s*[-_.]?\s*0/.test(s)) return "phase0";
+  if (/^step\s*[-_.]?\s*1\s*[-_.]?\s*5|^step\s*[-_.]?\s*1|route/.test(s)) return "step1";
+  if (/provider/.test(s)) return "phase0";
+  if (/^step\s*[-_.]?\s*2|narration|script|voice|tts/.test(s)) return "step2_voice";
+  if (/^step\s*[-_.]?\s*3|sample|visual|\b3d\b|3d[-_]|map/.test(s)) return "step3_samples";
+  if (/^step\s*[-_.]?\s*4|^c\d+|chunk/.test(s)) return "step4_chunks";
+  if (/^step\s*[-_.]?\s*5|music|master/.test(s)) return "step5_master";
+  if (/^step\s*[-_.]?\s*6|title|cover/.test(s)) return "step6_cover";
+  if (/^step\s*[-_.]?\s*7|draft/.test(s)) return "step7_drafts";
+  return null;
+}
+
 function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScopes, archivalExists, minitoolInfo, wechatSticker, hasMasterVideo, ttsCompliance, wbState, pendingGates = [] }) {
   const chunks = Array.isArray(renderManifest?.chunks) ? renderManifest.chunks : [];
   const allChunksApproved = chunks.length > 0 && chunks.every((c) => reviewScopes[c.id]?.user?.decision === "APPROVED");
@@ -967,27 +1010,65 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
   );
   const pendingScopes = new Set((pendingGates || []).map((g) => g.scope));
   const pendingScope = wbState?.pendingGate?.scope || null;
+  const primaryPending = !readOnlyLegacy && Array.isArray(pendingGates) && pendingGates.length > 0 ? pendingGates[0] : null;
+  const mainStageRaw = wbState?.tracks?.main?.stage || null;
+  const mainStatusRaw = wbState?.tracks?.main?.status || null;
 
-  const enforceGateConsistency = (steps) =>
-    steps.map((s) => {
-      // 旧片零写入保护，且现代项目步骤的 needs_user 必须与 pendingGates 严格一一对应
-      let status = s.status;
-      if (readOnlyLegacy && status === "needs_user") {
-        status = hasMasterVideo ? "done" : "pending";
-      } else if (!readOnlyLegacy && status === "needs_user" && !pendingScopes.has(s.gateScope)) {
-        status = s.reviewEvidence?.user?.decision === "APPROVED" ? "done" : "running";
-      } else if (!readOnlyLegacy && pendingScopes.has(s.gateScope)) {
-        status = "needs_user";
+  const enforceGateConsistency = (steps) => {
+    const cloned = steps.map((s) => ({
+      ...s,
+      reviewEvidence: reviewScopes[s.gateScope] || null,
+      primaryMedia: null,
+      compareMedia: null,
+      details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: reviewScopes[c.id]?.user?.decision === "APPROVED" ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
+    }));
+
+    // 若没有任何工序精确命中 primaryPending.scope，则按细粒度阶段归属映射到对应工序并对齐 gateScope
+    if (primaryPending && !cloned.some((s) => s.gateScope === primaryPending.scope)) {
+      const targetId = matchSpineStepId(skill, primaryPending.scope) || matchSpineStepId(skill, mainStageRaw);
+      const targetStep = targetId ? cloned.find((s) => s.id === targetId) : null;
+      if (targetStep) {
+        targetStep.status = "needs_user";
+        targetStep.gateScope = primaryPending.scope;
+        targetStep.reviewEvidence = reviewScopes[primaryPending.scope] || targetStep.reviewEvidence;
       }
-      return {
-        ...s,
-        status,
-        reviewEvidence: reviewScopes[s.gateScope] || null,
-        primaryMedia: null,
-        compareMedia: null,
-        details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: reviewScopes[c.id]?.user?.decision === "APPROVED" ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
-      };
-    });
+    }
+
+    // 旧片零写入保护，且现代项目步骤的 needs_user 必须与 pendingGates 严格一一对应
+    for (const s of cloned) {
+      if (readOnlyLegacy && s.status === "needs_user") {
+        s.status = hasMasterVideo ? "done" : "pending";
+      } else if (!readOnlyLegacy && s.status === "needs_user" && !pendingScopes.has(s.gateScope)) {
+        s.status = s.reviewEvidence?.user?.decision === "APPROVED" ? "done" : "running";
+      } else if (!readOnlyLegacy && pendingScopes.has(s.gateScope)) {
+        s.status = "needs_user";
+      }
+    }
+
+    // 根据当前活跃主轴工序自动将排在其前面的 pending 主轴工序升级为 done
+    if (!readOnlyLegacy) {
+      const spine = cloned.filter((s) => s.group !== "branch");
+      let activeSpineIdx = spine.findIndex((s) => s.status === "needs_user");
+      if (activeSpineIdx < 0 && mainStageRaw) {
+        const stageId = matchSpineStepId(skill, mainStageRaw);
+        if (stageId) activeSpineIdx = spine.findIndex((s) => s.id === stageId);
+      }
+      if (activeSpineIdx < 0) {
+        activeSpineIdx = spine.findIndex((s) => s.status === "running");
+      }
+      if (activeSpineIdx >= 0) {
+        for (let i = 0; i < activeSpineIdx; i += 1) {
+          if (spine[i].status === "pending") spine[i].status = "done";
+        }
+        const activeStep = spine[activeSpineIdx];
+        if (activeStep && activeStep.status === "pending" && !primaryPending && mainStatusRaw === "running") {
+          activeStep.status = "running";
+        }
+      }
+    }
+
+    return cloned;
+  };
 
   if (skill === "cooking-process-video") {
     return enforceGateConsistency([
@@ -1249,8 +1330,14 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
   ];
   function branch(id, label, state, detail, defaultLens, scope = id) {
     tracksSummary.push({ id, label, status: state, detail });
-    const step = steps.find((s) => s.gateScope === scope);
-    const attrs = { label, status: pendingGates.some((g) => g.scope === scope) ? "needs_user" : state, defaultLens };
+    const step = steps.find(
+      (s) => s.gateScope === scope
+        || (scope === "archival-selection" && s.id === "step55_archival")
+        || (scope === "wechat-photos" && s.id === "wechat_photos")
+        || (scope === "drafts" && s.id === "step7_drafts"),
+    );
+    const isStepGated = pendingGates.some((g) => g.scope === scope || (step && g.scope === step.gateScope));
+    const attrs = { label, status: isStepGated ? "needs_user" : state, defaultLens };
     if (step) Object.assign(step, attrs);
     else steps.push({ id, group: "branch", gateScope: scope, ...attrs });
   }

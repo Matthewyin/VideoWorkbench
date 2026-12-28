@@ -63,6 +63,202 @@ function buildSteps(project) {
   return base;
 }
 
+const DEFAULT_LEFT_W = 296;
+const DEFAULT_RIGHT_W = 384;
+const MIN_LEFT_W = 220;
+const MAX_LEFT_W = 520;
+const MIN_RIGHT_W = 280;
+const MAX_RIGHT_W = 660;
+const MIN_STAGE_WITH_SPLITTERS = 372; // 360px 中栏最小宽度 + 两个 6px 分隔条
+
+// 跟踪是否存在有效拖拽，供重渲染入口兜底清理意外残留的 is-resizing-panes
+let isActivePaneDrag = false;
+
+function clampWidth(val, min, max) {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function isValidHexColor(str) {
+  return /^#[0-9a-fA-F]{3,8}$/.test(String(str || '').trim());
+}
+
+// 精炼常见工序标题，拆分短编号徽记与主标题，消除左栏窄宽下的单字孤行折行
+const STEP_LABEL_MAP = new Map([
+  ['Phase 0 · 立项与选声/配色', { code: 'P0', title: '立项与选声配色' }],
+  ['Phase 0 · 类型与声音路线', { code: 'P0', title: '类型与声音路线' }],
+  ['Step 1 · 史实考证与图源快筛', { code: 'S1', title: '史实考证与图源快筛' }],
+  ['Step 1 · 实拍与尺寸分件考据', { code: 'S1', title: '尺寸分件考据' }],
+  ['Step 2 · 口播写稿与 TTS 锁轴', { code: 'S2', title: '口播写稿与锁轴' }],
+  ['Step 2 · 双轨 3D 建模', { code: 'S2', title: '双轨三维建模' }],
+  ['Step 3 · 地图/净图/3D 与样张拍板', { code: 'S3', title: '地图净图与三维样张' }],
+  ['Step 3 · 关键帧与连续全片预演', { code: 'S3', title: '关键帧与全片预演' }],
+  ['Step 4 · C01..Cn 逐章渲染与拍板', { code: 'S4', title: '逐章渲染与审片' }],
+  ['Step 4 · 远端批渲与断点续跑', { code: 'S4', title: '远端批渲与续跑' }],
+  ['Step 5 · 无损总装与配乐终审', { code: 'S5', title: '无损总装与配乐' }],
+  ['Step 5 · 无损总装与接缝终检', { code: 'S5', title: '无损总装与终检' }],
+  ['Step 5.5 · 独立老照片短片', { code: '5.5', title: '独立老照片短片' }],
+  ['Step 6 · 正片标题与 A-H 封面', { code: 'S6', title: '正片标题与封面' }],
+  ['Step 6 · 三层标题与 3:4 封面', { code: 'S6', title: '三层标题与封面' }],
+  ['Step 6.5 · 小红书互动小工具', { code: '6.5', title: '小红书互动小工具' }],
+  ['Step 6.5 · 3D 拆解互动小工具', { code: '6.5', title: '三维拆解小工具' }],
+  ['Step 6.5 · 食材解剖/炊具小工具', { code: '6.5', title: '食材炊具小工具' }],
+  ['Step 6.5 · 独立小红书小工具', { code: '6.5', title: '独立小红书小工具' }],
+  ['Step 7 · 双平台视频草稿', { code: 'S7', title: '双平台视频草稿' }],
+  ['轨道2 · 公众号老照片贴图', { code: '轨2', title: '公众号老照片贴图' }],
+  ['门禁一 · 方案选型与四本账预算', { code: 'G1', title: '方案与四本账预算' }],
+  ['门禁二 · 0积分 24fps 粗剪与构图', { code: 'G2', title: '粗剪与构图核验' }],
+  ['门禁三 · 最难单镜试拍四态抽帧', { code: 'G3', title: '单镜试拍四态抽帧' }],
+  ['门禁四 · 三层校验与 1× 原速终审', { code: 'G4', title: '三层校验与终审' }],
+  ['老照片短片 · ≤60 秒', { code: '支', title: '老照片短片 ≤60s' }],
+  ['公众号装裱贴图', { code: '图', title: '公众号装裱贴图' }],
+  ['公众号长文', { code: '文', title: '公众号长文' }],
+  ['小红书主题图文', { code: '红', title: '小红书主题图文' }],
+  ['小红书老照片图文', { code: '老', title: '小红书老照片图文' }],
+  ['YouTube 双语草稿', { code: 'YT', title: 'YouTube 双语草稿' }],
+  ['视频号与小红书草稿', { code: '稿', title: '视频号小红书草稿' }],
+  ['小红书小工具', { code: '具', title: '小红书小工具' }],
+]);
+
+const CN_NUM_MAP = { 一: '1', 二: '2', 三: '3', 四: '4', 五: '5', 六: '6' };
+
+export function formatStepDisplay(step, idx = 0, isBranch = false) {
+  const raw = String(step?.label || '').trim();
+  const mapped = STEP_LABEL_MAP.get(raw);
+  if (mapped) return mapped;
+
+  const sepIdx = raw.indexOf(' · ');
+  if (sepIdx > 0) {
+    const prefix = raw.slice(0, sepIdx).trim();
+    const rest = raw.slice(sepIdx + 3).trim();
+    let code = '';
+    const pm = prefix.match(/^phase\s*(\d+)$/i);
+    const sm = prefix.match(/^step\s*(\d+(?:\.\d+)?)$/i);
+    const gm = prefix.match(/^门禁([一二三四五六]|\d+)$/);
+    const tm = prefix.match(/^轨道(\d+)$/);
+    if (pm) code = `P${pm[1]}`;
+    else if (sm) code = sm[1].includes('.') ? sm[1] : `S${sm[1]}`;
+    else if (gm) code = `G${CN_NUM_MAP[gm[1]] || gm[1]}`;
+    else if (tm) code = `轨${tm[1]}`;
+    else code = prefix.slice(0, 3);
+    return { code, title: rest || raw };
+  }
+
+  return {
+    code: isBranch ? '支' : `S${idx + 1}`,
+    title: raw || `工序 ${idx + 1}`,
+  };
+}
+
+function bindPaneSplitter(splitterEl, container, side, getWidths, onLive, onCommit, onResizeEnd) {
+  if (!splitterEl) return;
+  let dragging = false;
+  let pointerId = null;
+  let startX = 0;
+  let startLeft = DEFAULT_LEFT_W;
+  let startRight = DEFAULT_RIGHT_W;
+  let liveLeft = DEFAULT_LEFT_W;
+  let liveRight = DEFAULT_RIGHT_W;
+
+  const applyBounds = (nextLeft, nextRight) => {
+    const cw = container.getBoundingClientRect().width || 1280;
+    if (side === 'left') {
+      const maxLeft = Math.max(MIN_LEFT_W, Math.min(MAX_LEFT_W, cw - nextRight - MIN_STAGE_WITH_SPLITTERS));
+      const clamped = clampWidth(nextLeft, MIN_LEFT_W, maxLeft);
+      liveLeft = clamped;
+      liveRight = nextRight;
+      container.style.setProperty('--wb-left-w', `${clamped}px`);
+    } else {
+      const maxRight = Math.max(MIN_RIGHT_W, Math.min(MAX_RIGHT_W, cw - nextLeft - MIN_STAGE_WITH_SPLITTERS));
+      const clamped = clampWidth(nextRight, MIN_RIGHT_W, maxRight);
+      liveLeft = nextLeft;
+      liveRight = clamped;
+      container.style.setProperty('--wb-right-w', `${clamped}px`);
+    }
+    onLive?.({ left: liveLeft, right: liveRight });
+  };
+
+  const handleMove = (e) => {
+    if (!dragging || (pointerId != null && e.pointerId !== pointerId)) return;
+    const dx = e.clientX - startX;
+    if (side === 'left') {
+      applyBounds(startLeft + dx, startRight);
+    } else {
+      applyBounds(startLeft, startRight - dx);
+    }
+  };
+
+  const finishDrag = (e) => {
+    if (!dragging) return;
+    if (e && e.type !== 'blur' && pointerId != null && e.pointerId !== undefined && e.pointerId !== pointerId) return;
+    dragging = false;
+    isActivePaneDrag = false;
+    const activePointerId = pointerId;
+    pointerId = null;
+    document.body.classList.remove('is-resizing-panes');
+    splitterEl.classList.remove('is-dragging');
+    window.removeEventListener('blur', finishDrag);
+    window.removeEventListener('pointermove', handleMove);
+    window.removeEventListener('pointerup', finishDrag);
+    window.removeEventListener('pointercancel', finishDrag);
+    try {
+      if (activePointerId != null && splitterEl.hasPointerCapture?.(activePointerId)) {
+        splitterEl.releasePointerCapture(activePointerId);
+      }
+    } catch {
+      // 忽略释放异常
+    }
+    if (onResizeEnd) onResizeEnd({ left: liveLeft, right: liveRight });
+    else onCommit?.({ left: liveLeft, right: liveRight });
+  };
+
+  splitterEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    const cur = getWidths();
+    startX = e.clientX;
+    startLeft = cur.left;
+    startRight = cur.right;
+    liveLeft = cur.left;
+    liveRight = cur.right;
+    dragging = true;
+    isActivePaneDrag = true;
+    pointerId = e.pointerId;
+    document.body.classList.add('is-resizing-panes');
+    splitterEl.classList.add('is-dragging');
+    window.addEventListener('blur', finishDrag);
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    try {
+      splitterEl.setPointerCapture(e.pointerId);
+    } catch {
+      // 忽略不支持捕获的环境，依赖 window 监听兜底
+    }
+  });
+
+  splitterEl.addEventListener('pointermove', handleMove);
+  splitterEl.addEventListener('pointerup', finishDrag);
+  splitterEl.addEventListener('pointercancel', finishDrag);
+  splitterEl.addEventListener('lostpointercapture', finishDrag);
+
+  splitterEl.addEventListener('dblclick', () => {
+    const cur = getWidths();
+    if (side === 'left') applyBounds(DEFAULT_LEFT_W, cur.right);
+    else applyBounds(cur.left, DEFAULT_RIGHT_W);
+    onCommit?.({ left: liveLeft, right: liveRight });
+  });
+
+  splitterEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const cur = getWidths();
+    const delta = e.key === 'ArrowRight' ? 16 : -16;
+    if (side === 'left') applyBounds(cur.left + delta, cur.right);
+    else applyBounds(cur.left, cur.right - delta);
+    onCommit?.({ left: liveLeft, right: liveRight });
+  });
+}
+
 function stepClass(status) {
   if (status === 'needs_user') return 'is-gate';
   if (status === 'done' || status === 'ready' || status === 'approved' || status === 'delivered') return 'is-done';
@@ -555,6 +751,9 @@ function renderMessagesBlock(project, uiState) {
 }
 
 export function renderCockpit(container, project, uiState, callbacks) {
+  if (!isActivePaneDrag) {
+    document.body.classList.remove('is-resizing-panes');
+  }
   if (!project) {
     container.innerHTML = `
       <div style="grid-column:1 / -1;padding:40px 24px;text-align:center;">
@@ -598,23 +797,35 @@ export function renderCockpit(container, project, uiState, callbacks) {
 
   const spineSteps = steps.filter((s) => s.group !== 'branch');
   const branchSteps = steps.filter((s) => s.group === 'branch');
+  const doneSpineCount = spineSteps.filter((s) => ['done', 'ready', 'approved', 'delivered'].includes(s.status)).length;
+  const spinePct = spineSteps.length > 0 ? Math.round((doneSpineCount / spineSteps.length) * 100) : 0;
+  const hasGatedSpine = spineSteps.some((s) => s.status === 'needs_user');
+  const hasGatedBranch = branchSteps.some((s) => s.status === 'needs_user');
+  const readyBranchCount = branchSteps.filter((s) => ['done', 'ready', 'approved', 'delivered'].includes(s.status)).length;
+  const branchDetailsOpen = hasGatedBranch || uiState.branchesOpen !== false;
 
-  const renderStepItems = (list) => list.map((s) => `
+  const renderStepItems = (list, isBranch = false) => list.map((s, idx) => {
+    const disp = formatStepDisplay(s, idx, isBranch);
+    return `
     <li>
-      <button type="button" class="wb-step-btn ${stepClass(s.status)}" ${s.id === activeStep?.id ? 'aria-current="step"' : ''} data-step-id="${escapeHtml(s.id)}">
-        <span class="wb-step-label">${escapeHtml(s.label)}</span>
+      <button type="button" class="wb-step-btn ${stepClass(s.status)}" ${s.id === activeStep?.id ? 'aria-current="step"' : ''} data-step-id="${escapeHtml(s.id)}" title="${escapeHtml(s.label)}">
+        <span class="wb-step-code">${escapeHtml(disp.code)}</span>
+        <span class="wb-step-label">${escapeHtml(disp.title)}</span>
         <span class="wb-state-word">${escapeHtml(statusLabel(s.status))}</span>
       </button>
     </li>
-  `).join('');
+  `;
+  }).join('');
 
-  const bgColor = project?.colors?.background || '默认底色';
+  const bgColorRaw = project?.colors?.background || '默认底色';
+  const colorDotHtml = isValidHexColor(bgColorRaw)
+    ? `<span class="wb-color-dot" style="background:${escapeHtml(bgColorRaw)};"></span>`
+    : '';
   const sessionText = project?.orca?.sessionId ? `会话 ${String(project.orca.sessionId).slice(-8)}` : '未绑定会话';
 
   const profileSwitch = project.profiles?.['16x9'] && project.profiles?.['9x16']
     ? `
       <div class="wb-profile-box">
-        <div class="wb-subtext" style="margin-bottom:6px;">原生双画幅轨道</div>
         <div class="wb-seg" role="tablist" aria-label="切换审片画幅" style="width:100%;">
           <button type="button" class="wb-seg-item" style="flex:1;" role="tab" aria-selected="${uiState.aspect !== '16x9'}" data-aspect="9x16">9:16 竖屏</button>
           <button type="button" class="wb-seg-item" style="flex:1;" role="tab" aria-selected="${uiState.aspect === '16x9'}" data-aspect="16x9">16:9 横屏</button>
@@ -635,23 +846,52 @@ export function renderCockpit(container, project, uiState, callbacks) {
     `
     : '';
 
+  const fullTitle = String(project.title || project.slug || '');
+  // 每次渲染都同步写入当前持久化栏宽，避免 SSE 自动刷新重置拖拽结果
+  const curLeftW = Number(uiState.leftPaneWidth) || DEFAULT_LEFT_W;
+  const curRightW = Number(uiState.rightPaneWidth) || DEFAULT_RIGHT_W;
+  container.style.setProperty('--wb-left-w', `${curLeftW}px`);
+  container.style.setProperty('--wb-right-w', `${curRightW}px`);
+
   container.innerHTML = `
     <aside class="wb-pane-left" aria-label="影片工序与分叉交付轨">
-      <div class="wb-pane-head">
-        <h2 class="wb-film-title">《${escapeHtml(project.title || project.slug)}》</h2>
-        <p class="wb-subtext">${escapeHtml(skillLabel(project.skill))} · 主色 ${escapeHtml(bgColor)} · ${escapeHtml(sessionText)}</p>
+      <div class="wb-left-header">
+        <h2 class="wb-film-title" title="《${escapeHtml(fullTitle)}》">《${escapeHtml(fullTitle)}》</h2>
+        <div class="wb-meta-tags">
+          <span class="wb-meta-tag">${escapeHtml(skillLabel(project.skill))}</span>
+          <span class="wb-meta-tag is-nowrap">${colorDotHtml}${escapeHtml(bgColorRaw)}</span>
+          <span class="wb-meta-tag is-nowrap">${escapeHtml(sessionText)}</span>
+        </div>
+        <div class="wb-spine-progress">
+          <div class="wb-spine-progress-head">
+            <span>主轴进度 ${doneSpineCount} / ${spineSteps.length}</span>
+            <span class="${hasGatedSpine ? 'wb-warn' : (spinePct === 100 ? 'wb-pass' : '')}">${hasGatedSpine ? '当前待拍板' : (spinePct === 100 ? '全部完成' : `${spinePct}%`)}</span>
+          </div>
+          <div class="wb-spine-track"><div class="wb-spine-fill ${hasGatedSpine ? 'is-amber' : (spinePct === 100 ? 'is-green' : '')}" style="width:${spinePct}%;"></div></div>
+        </div>
+        ${profileSwitch}
       </div>
-      ${profileSwitch}
-      <div class="wb-track-group-title">主轴制作工序</div>
-      <ul class="wb-step-list">${renderStepItems(spineSteps)}</ul>
-      ${branchSteps.length > 0 ? `
-        <div class="wb-track-group-title">并行交付支线</div>
-        <ul class="wb-step-list">${renderStepItems(branchSteps)}</ul>
-      ` : ''}
-      ${legacyActionsHtml}
+      <div class="wb-left-scroll">
+        <div class="wb-track-group-title">主轴制作工序</div>
+        <ul class="wb-step-list">${renderStepItems(spineSteps, false)}</ul>
+        ${branchSteps.length > 0 ? `
+          <details class="wb-branch-details" id="wbBranchDetails" ${branchDetailsOpen ? 'open' : ''}>
+            <summary class="wb-branch-summary">
+              <span>并行交付支线</span>
+              <span class="wb-branch-count ${hasGatedBranch ? 'wb-warn' : ''}">${hasGatedBranch ? '待拍板 · ' : ''}已就绪 ${readyBranchCount} / ${branchSteps.length}</span>
+            </summary>
+            <ul class="wb-step-list">${renderStepItems(branchSteps, true)}</ul>
+          </details>
+        ` : ''}
+        ${legacyActionsHtml}
+      </div>
     </aside>
 
+    <div class="wb-splitter" id="wbSplitterLeft" role="separator" aria-orientation="vertical" aria-label="拖拽调整左栏宽度" tabindex="0" title="拖拽调整左栏宽度（双击恢复默认）"></div>
+
     <div class="wb-pane-stage" id="inspectorMount"></div>
+
+    <div class="wb-splitter" id="wbSplitterRight" role="separator" aria-orientation="vertical" aria-label="拖拽调整右栏宽度" tabindex="0" title="拖拽调整右栏宽度（双击恢复默认）"></div>
 
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
       ${renderGatePanel(project, activeGate, activeDraft, Boolean(uiState.isLoopback))}
@@ -661,6 +901,25 @@ export function renderCockpit(container, project, uiState, callbacks) {
       ${renderMessagesBlock(project, uiState)}
     </aside>
   `;
+
+  // 绑定双分隔条拖拽调宽（Pointer Events + 双击复位 + 方向键微调）
+  const getLiveWidths = () => ({
+    left: Number(uiState.leftPaneWidth) || DEFAULT_LEFT_W,
+    right: Number(uiState.rightPaneWidth) || DEFAULT_RIGHT_W,
+  });
+  const onLiveWidths = (next) => callbacks.onPaneWidthsLive?.(next);
+  const onCommitWidths = (next) => callbacks.onPaneWidthsChange?.(next);
+  const onResizeEnd = (next) => callbacks.onPaneResizeEnd?.(next);
+  bindPaneSplitter(container.querySelector('#wbSplitterLeft'), container, 'left', getLiveWidths, onLiveWidths, onCommitWidths, onResizeEnd);
+  bindPaneSplitter(container.querySelector('#wbSplitterRight'), container, 'right', getLiveWidths, onLiveWidths, onCommitWidths, onResizeEnd);
+
+  // 记忆并行交付支线折叠状态（若有支线待拍板则保持展开提示）
+  const branchDetailsEl = container.querySelector('#wbBranchDetails');
+  if (branchDetailsEl) {
+    branchDetailsEl.addEventListener('toggle', () => {
+      if (!hasGatedBranch) callbacks.onBranchesToggle?.(branchDetailsEl.open);
+    });
+  }
 
   // 渲染中央暗房舞台
   container.classList.toggle('is-focus-canvas', Boolean(uiState.focusCanvas));

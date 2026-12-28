@@ -1465,7 +1465,11 @@ export function createWorkbenchServer({
         if (clean.includes("..")) return sendJson(res, 403, { ok: false, error: "forbidden" });
         const candidate = path.join(webRoot, clean);
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return streamFileWithRange(req, res, candidate);
+          const ext = path.extname(candidate).toLowerCase();
+          const staticHeaders = [".html", ".css", ".mjs", ".js"].includes(ext)
+            ? { "cache-control": "no-cache" }
+            : {};
+          return streamFileWithRange(req, res, candidate, staticHeaders);
         }
         if (pathname === "/favicon.ico") {
           res.writeHead(204);
@@ -1474,7 +1478,7 @@ export function createWorkbenchServer({
         }
         const fallbackIndex = path.join(webRoot, "index.html");
         if (fs.existsSync(fallbackIndex)) {
-          return streamFileWithRange(req, res, fallbackIndex);
+          return streamFileWithRange(req, res, fallbackIndex, { "cache-control": "no-cache" });
         }
         return sendJson(res, 404, { ok: false, error: "web_not_built_yet" });
       }

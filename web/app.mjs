@@ -21,6 +21,44 @@ import { renderLightbox } from './views/lightbox.mjs';
 import { renderSlate } from './views/slate.mjs';
 import { stepVideoByFrame } from './views/inspector.mjs';
 
+const PANE_WIDTHS_KEY = 'wb_pane_widths_v1';
+const DEFAULT_LEFT_W = 296;
+const DEFAULT_RIGHT_W = 384;
+const MIN_LEFT_W = 220;
+const MAX_LEFT_W = 520;
+const MIN_RIGHT_W = 280;
+const MAX_RIGHT_W = 660;
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function loadPaneWidths() {
+  try {
+    const raw = window.localStorage?.getItem(PANE_WIDTHS_KEY);
+    if (!raw) return { left: DEFAULT_LEFT_W, right: DEFAULT_RIGHT_W };
+    const parsed = JSON.parse(raw);
+    return {
+      left: clampInt(parsed?.left, MIN_LEFT_W, MAX_LEFT_W, DEFAULT_LEFT_W),
+      right: clampInt(parsed?.right, MIN_RIGHT_W, MAX_RIGHT_W, DEFAULT_RIGHT_W),
+    };
+  } catch {
+    return { left: DEFAULT_LEFT_W, right: DEFAULT_RIGHT_W };
+  }
+}
+
+function savePaneWidths(left, right) {
+  try {
+    window.localStorage?.setItem(PANE_WIDTHS_KEY, JSON.stringify({ left, right }));
+  } catch {
+    // 忽略无痕模式或存储不可用
+  }
+}
+
+const initialPaneWidths = loadPaneWidths();
+
 const state = {
   bootstrap: null,
   agentsInfo: null,
@@ -36,6 +74,9 @@ const state = {
   showRuler: true,
   rulerUserToggled: false,
   focusCanvas: false,
+  leftPaneWidth: initialPaneWidths.left,
+  rightPaneWidth: initialPaneWidths.right,
+  branchesOpen: true,
   canvasZoom: 1,
   canvasPanX: 0,
   canvasPanY: 0,
@@ -61,6 +102,7 @@ let currentLanBase = '';
 let isAuthenticated = false;
 let lastNotifiedGateKey = '';
 let initialDetailLoaded = false;
+let deferredRenderAfterResize = false;
 
 function stopRealtime() {
   if (refreshTimer) {
@@ -288,6 +330,12 @@ function renderTopbar() {
 }
 
 function renderActiveView() {
+  // 拖拽分隔条期间暂缓重建 DOM，避免销毁正在捕获指针的节点并残留锁定状态
+  if (document.body.classList.contains('is-resizing-panes')) {
+    deferredRenderAfterResize = true;
+    return;
+  }
+
   const appEl = document.getElementById('wbApp');
   const cockpitEl = document.getElementById('viewCockpit');
   const lightboxEl = document.getElementById('viewLightbox');
@@ -311,6 +359,27 @@ function renderActiveView() {
     onToggleFocusCanvas: () => {
       state.focusCanvas = !state.focusCanvas;
       renderActiveView();
+    },
+    onPaneWidthsLive: ({ left, right }) => {
+      state.leftPaneWidth = clampInt(left, MIN_LEFT_W, MAX_LEFT_W, DEFAULT_LEFT_W);
+      state.rightPaneWidth = clampInt(right, MIN_RIGHT_W, MAX_RIGHT_W, DEFAULT_RIGHT_W);
+    },
+    onPaneWidthsChange: ({ left, right }) => {
+      state.leftPaneWidth = clampInt(left, MIN_LEFT_W, MAX_LEFT_W, DEFAULT_LEFT_W);
+      state.rightPaneWidth = clampInt(right, MIN_RIGHT_W, MAX_RIGHT_W, DEFAULT_RIGHT_W);
+      savePaneWidths(state.leftPaneWidth, state.rightPaneWidth);
+    },
+    onPaneResizeEnd: ({ left, right }) => {
+      state.leftPaneWidth = clampInt(left, MIN_LEFT_W, MAX_LEFT_W, DEFAULT_LEFT_W);
+      state.rightPaneWidth = clampInt(right, MIN_RIGHT_W, MAX_RIGHT_W, DEFAULT_RIGHT_W);
+      savePaneWidths(state.leftPaneWidth, state.rightPaneWidth);
+      if (deferredRenderAfterResize) {
+        deferredRenderAfterResize = false;
+        renderActiveView();
+      }
+    },
+    onBranchesToggle: (isOpen) => {
+      state.branchesOpen = Boolean(isOpen);
     },
     onCanvasTransformChange: ({ zoom, panX, panY, mediaKey }) => {
       state.canvasZoom = zoom;

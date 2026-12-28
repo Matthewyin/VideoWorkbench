@@ -1903,3 +1903,114 @@ test("wb_state.py patch 修改磁盘门禁状态后 SSE 自动推送 project_upd
   assert.equal(updatedRes.json.project.status, "needs_user");
   assert.equal(updatedRes.json.project.pendingGates[0]?.gateId, "g-auto-1");
 });
+
+test("细粒度门禁 scope 准确映射主轴工序高亮并升级前置工序，静态资源返回 no-cache", async (t) => {
+  const tmp = fixtureDir("wb-step-map-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath } = createFakeOrcaStub(binDir);
+
+  // 夹具 1：Step 3 细粒度 3D 预检门禁
+  const s3Dir = path.join(travelRoot, "projects", "demo-s3-gate");
+  writeJson(path.join(s3Dir, "scenic.json"), { slug: "demo-s3-gate" });
+  writeJson(path.join(s3Dir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-s3-gate",
+    title: "三维样张映射测试",
+    skill: "scenic-history-video",
+    tracks: { main: { status: "needs_user", stage: "step3-0-3d-preflight-v1" } },
+    pendingGate: {
+      gateId: "g-s3-1",
+      scope: "step3-0-3d-preflight-v1",
+      kind: "general_confirm",
+      title: "Step 3.0 · 3D 建模预检待拍板",
+    },
+  });
+
+  // 夹具 2：Step 2 细粒度 narration-v2 门禁
+  const s2Dir = path.join(travelRoot, "projects", "demo-s2-gate");
+  writeJson(path.join(s2Dir, "scenic.json"), { slug: "demo-s2-gate" });
+  writeJson(path.join(s2Dir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-s2-gate",
+    title: "口播映射测试",
+    skill: "scenic-history-video",
+    pendingGate: {
+      gateId: "g-s2-1",
+      scope: "narration-v2",
+      kind: "general_confirm",
+      title: "Step 2 · 口播稿待拍板",
+    },
+  });
+
+  // 夹具 3：无阻塞门禁但主轴已在 Step 4 运行中
+  const s4RunDir = path.join(travelRoot, "projects", "demo-s4-run");
+  writeJson(path.join(s4RunDir, "scenic.json"), { slug: "demo-s4-run" });
+  writeJson(path.join(s4RunDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "demo-s4-run",
+    title: "渲染推进映射测试",
+    skill: "scenic-history-video",
+    tracks: { main: { status: "running", stage: "step4-render-v1" } },
+    pendingGate: null,
+  });
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 验证 step3-0-3d-preflight-v1 精确映射到 step3_samples，且前置工序自动升级为 done
+  const s3Res = await httpRequest(`${baseUrl}/api/projects/demo-s3-gate`);
+  assert.equal(s3Res.status, 200);
+  const s3Steps = new Map(s3Res.json.project.steps.map((s) => [s.id, s]));
+  assert.equal(s3Steps.get("step3_samples").status, "needs_user");
+  assert.equal(s3Steps.get("step3_samples").gateScope, "step3-0-3d-preflight-v1");
+  assert.equal(s3Steps.get("phase0").status, "done");
+  assert.equal(s3Steps.get("step1").status, "done");
+  assert.equal(s3Steps.get("step2_voice").status, "done");
+  assert.equal(s3Steps.get("step4_chunks").status, "pending");
+  const s3Pending = new Set(s3Res.json.project.pendingGates.map((g) => g.scope));
+  for (const st of s3Res.json.project.steps) {
+    if (st.status === "needs_user") assert.ok(s3Pending.has(st.gateScope));
+  }
+
+  // 验证 narration-v2 精确映射到 step2_voice，前置 phase0/step1 为 done
+  const s2Res = await httpRequest(`${baseUrl}/api/projects/demo-s2-gate`);
+  assert.equal(s2Res.status, 200);
+  const s2Steps = new Map(s2Res.json.project.steps.map((s) => [s.id, s]));
+  assert.equal(s2Steps.get("step2_voice").status, "needs_user");
+  assert.equal(s2Steps.get("step2_voice").gateScope, "narration-v2");
+  assert.equal(s2Steps.get("phase0").status, "done");
+  assert.equal(s2Steps.get("step1").status, "done");
+
+  // 验证无门禁运行态时活跃主轴为 running，前置为 done
+  const s4Res = await httpRequest(`${baseUrl}/api/projects/demo-s4-run`);
+  assert.equal(s4Res.status, 200);
+  const s4Steps = new Map(s4Res.json.project.steps.map((s) => [s.id, s]));
+  assert.equal(s4Steps.get("step4_chunks").status, "running");
+  assert.equal(s4Steps.get("phase0").status, "done");
+  assert.equal(s4Steps.get("step1").status, "done");
+  assert.equal(s4Steps.get("step2_voice").status, "done");
+  assert.equal(s4Steps.get("step3_samples").status, "done");
+
+  // 验证 web/ 静态资源返回 cache-control: no-cache
+  for (const asset of ["/", "/styles.css", "/app.mjs", "/views/cockpit.mjs"]) {
+    const r = await httpGet(`${baseUrl}${asset}`);
+    assert.equal(r.status, 200, asset);
+    assert.equal(r.headers["cache-control"], "no-cache", `expected no-cache for ${asset}`);
+  }
+});

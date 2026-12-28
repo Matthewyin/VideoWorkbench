@@ -975,12 +975,6 @@ function isPendingGateApprovedOnDisk({ pg, reviewScopes, wbState, slug }) {
   });
 }
 
-function isChunkUserApproved(chunk, reviewScopes) {
-  const rev = reviewScopes[chunk?.id]?.user;
-  if (rev?.decision !== "APPROVED") return false;
-  return !chunk?.signature || !rev?.signature || rev.signature === chunk.signature;
-}
-
 function mergeNonNull(base = {}, override = {}) {
   const out = { ...base };
   for (const [k, v] of Object.entries(override || {})) {
@@ -1048,7 +1042,7 @@ export function matchSpineStepId(skill, scopeOrStage) {
 
 function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScopes, archivalExists, minitoolInfo, wechatSticker, hasMasterVideo, ttsCompliance, wbState, pendingGates = [] }) {
   const chunks = Array.isArray(renderManifest?.chunks) ? renderManifest.chunks : [];
-  const allChunksApproved = chunks.length > 0 && chunks.every((c) => isChunkUserApproved(c, reviewScopes));
+  const allChunksApproved = chunks.length > 0 && chunks.every((c) => reviewScopes[c.id]?.user?.decision === "APPROVED");
   const hasVoiceApproved = reviewScopes.voice?.user?.decision === "APPROVED";
   const hasTitleApproved = reviewScopes.title?.user?.decision === "APPROVED";
   const hasCoverApproved = Object.keys(reviewScopes).some((k) => k.startsWith("cover-") && reviewScopes[k]?.user?.decision === "APPROVED");
@@ -1067,7 +1061,7 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
       reviewEvidence: reviewScopes[s.gateScope] || null,
       primaryMedia: null,
       compareMedia: null,
-      details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: isChunkUserApproved(c, reviewScopes) ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
+      details: s.id === "step4_chunks" ? { chunks: chunks.map((c) => ({ id: c.id, state: reviewScopes[c.id]?.user?.decision === "APPROVED" ? "approved" : c.state || "planned", signature: c.signature || null })) } : {},
     }));
 
     // 若没有任何工序精确命中 primaryPending.scope，则按细粒度阶段归属映射到对应工序并对齐 gateScope
@@ -1147,7 +1141,7 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
     { id: "step1", group: "spine", label: "Step 1 · 史实考证与图源快筛", status: renderManifest || hasMasterVideo ? "done" : "pending", gateScope: "step1", defaultLens: "frame" },
     { id: "step2_voice", group: "spine", label: "Step 2 · 口播写稿与 TTS 锁轴", status: hasVoiceApproved ? "done" : ttsCompliance.segments.length > 0 ? (pendingScope === "voice" && !readOnlyLegacy ? "needs_user" : "running") : "pending", gateScope: "voice", defaultLens: "tts" },
     { id: "step3_samples", group: "spine", label: "Step 3 · 地图/净图/3D 与样张拍板", status: hasSampleApproved ? "done" : chunks.length > 0 ? "running" : "pending", gateScope: "samples", defaultLens: "compare" },
-    { id: "step4_chunks", group: "spine", label: "Step 4 · C01..Cn 逐章渲染与拍板", status: allChunksApproved ? "done" : chunks.some((c) => c.id === pendingScope) && !readOnlyLegacy ? "needs_user" : chunks.length > 0 ? "running" : "pending", gateScope: chunks.find((c) => !isChunkUserApproved(c, reviewScopes))?.id || "C01", defaultLens: "ruler" },
+    { id: "step4_chunks", group: "spine", label: "Step 4 · C01..Cn 逐章渲染与拍板", status: allChunksApproved ? "done" : chunks.some((c) => c.id === pendingScope) && !readOnlyLegacy ? "needs_user" : chunks.length > 0 ? "running" : "pending", gateScope: chunks.find((c) => reviewScopes[c.id]?.user?.decision !== "APPROVED")?.id || "C01", defaultLens: "ruler" },
     { id: "step5_master", group: "spine", label: "Step 5 · 无损总装与配乐终审", status: hasMasterVideo ? "done" : "pending", gateScope: "music-0", defaultLens: "ruler" },
     { id: "step55_archival", group: "branch", label: "Step 5.5 · 独立老照片短片", status: archivalExists ? "running" : "pending", gateScope: "archival-selection", defaultLens: "compare" },
     { id: "wechat_photos", group: "branch", label: "轨道2 · 公众号老照片贴图", status: wechatSticker.draftStatus === "draft_saved" ? "done" : wechatSticker.images.length > 0 ? "running" : "pending", gateScope: "wechat-photos", defaultLens: "sticker" },
@@ -1157,7 +1151,7 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
   ]);
 }
 
-function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, slug }) {
+function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug }) {
   const gates = [];
   if (wbState?.pendingGate && wbState.pendingGate.scope) {
     const pg = wbState.pendingGate;
@@ -1181,11 +1175,11 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
           : [],
       });
     }
-  } else if (!readOnlyLegacy && renderManifest && Array.isArray(renderManifest.chunks)) {
-    // 若无 wbState.pendingGate，但存在工程/独立审已过而用户未签（或重渲后签名更新未重签）的分段，自动 surfacing
+  } else if (!readOnlyLegacy && !hasMasterVideo && renderManifest && Array.isArray(renderManifest.chunks)) {
+    // 若无 wbState.pendingGate 且尚未产出母版成片，存在独立审已过而用户未签的分段时自动 surfacing
     for (const c of renderManifest.chunks) {
       const indOk = reviewScopes[c.id]?.independent?.decision === "APPROVED" || reviewScopes[c.id]?.independent?.decision === "PASS";
-      const userOk = isChunkUserApproved(c, reviewScopes);
+      const userOk = reviewScopes[c.id]?.user?.decision === "APPROVED";
       // 打回后尚未重渲产生新签名的分段不再自动浮现为待拍板门禁
       const rej = wbState?.rejectedScopes?.[c.id];
       if (rej && (rej.signature || null) === (c.signature || null)) continue;
@@ -1337,7 +1331,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
   }
   const minitoolInfo = inspectMinitool(tool, slug);
   const ttsCompliance = buildTtsCompliance(mainDir, slug, skill);
-  const pendingGates = readOnlyLegacy ? [] : buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, slug });
+  const pendingGates = readOnlyLegacy ? [] : buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug });
   const steps = buildStepsForSkill({
     skill,
     readOnlyLegacy,
@@ -1585,6 +1579,11 @@ export function sortSummaries(summaries) {
     const ra = rank(a);
     const rb = rank(b);
     if (ra !== rb) return ra - rb;
+    const ta = Date.parse(a.updatedAt || "");
+    const tb = Date.parse(b.updatedAt || "");
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return tb - ta;
+    }
     return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
   });
 }

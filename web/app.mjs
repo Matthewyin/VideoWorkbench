@@ -22,6 +22,28 @@ import { renderSlate } from './views/slate.mjs';
 import { stepVideoByFrame, extractGateAttachments } from './views/inspector.mjs';
 
 const PANE_WIDTHS_KEY = 'wb_pane_widths_v1';
+const ACTIVE_SLUG_SESSION_KEY = 'wb_active_slug_v1';
+const ACTIVE_SLUG_LOCAL_KEY = 'wb_last_slug_v1';
+
+function loadSavedActiveSlug() {
+  try {
+    return window.sessionStorage?.getItem(ACTIVE_SLUG_SESSION_KEY)
+      || window.localStorage?.getItem(ACTIVE_SLUG_LOCAL_KEY)
+      || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveActiveSlug(slug) {
+  if (!slug) return;
+  try {
+    window.sessionStorage?.setItem(ACTIVE_SLUG_SESSION_KEY, slug);
+    window.localStorage?.setItem(ACTIVE_SLUG_LOCAL_KEY, slug);
+  } catch {
+    // 忽略无痕模式或存储不可用
+  }
+}
 const DEFAULT_LEFT_W = 296;
 const DEFAULT_RIGHT_W = 384;
 const MIN_LEFT_W = 220;
@@ -63,7 +85,7 @@ const state = {
   bootstrap: null,
   agentsInfo: null,
   projects: [],
-  activeSlug: '',
+  activeSlug: loadSavedActiveSlug(),
   activeDetail: null,
   mode: 'cockpit',
   isLoopback: false,
@@ -614,6 +636,7 @@ async function loadDetail(slug, refresh = false) {
 
 async function selectProject(slug) {
   state.activeSlug = slug;
+  saveActiveSlug(slug);
   state.activeStepId = '';
   state.activeLens = '';
   state.userPickedLens = false;
@@ -636,9 +659,13 @@ async function refreshAll(refresh = false) {
     state.externalVolumeMounted = projRes.externalVolumeMounted ?? boot.externalVolumeMounted ?? true;
     state.projects = Array.isArray(projRes.projects) ? projRes.projects : [];
     if (!state.activeSlug || !state.projects.some((p) => p.slug === state.activeSlug)) {
-      state.activeSlug = state.projects[0]?.slug || '';
+      const saved = loadSavedActiveSlug();
+      state.activeSlug = (saved && state.projects.some((p) => p.slug === saved))
+        ? saved
+        : (state.projects[0]?.slug || '');
     }
     if (state.activeSlug) {
+      saveActiveSlug(state.activeSlug);
       await loadDetail(state.activeSlug, refresh);
     } else {
       state.activeDetail = null;

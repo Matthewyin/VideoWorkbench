@@ -2822,4 +2822,34 @@ test("re-opened same-scope v2 pendingGate with new signature is not hidden by ol
 
   const afterV2 = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
   assert.equal(afterV2.json.project.pendingGates.length, 0);
+
+  // 4. 已产出成片且 C01-user.json 为组合哈希签名的完结项目（如历史归档成片）绝不能误浮现 Step 4 C01 待拍板门禁
+  const archivedSlug = "demo-archived-gate";
+  const archivedDir = path.join(travelRoot, "projects", archivedSlug);
+  fs.mkdirSync(path.join(archivedDir, "output"), { recursive: true });
+  fs.writeFileSync(path.join(archivedDir, "output", `${archivedSlug}-v1.mp4`), "finished-master-video", "utf8");
+  writeJson(path.join(archivedDir, "scenic.json"), { slug: archivedSlug, aspect: "9x16" });
+  writeJson(path.join(archivedDir, "render-manifest.json"), {
+    schema: 1,
+    profile: "scenic",
+    chunks: [{ id: "C01", state: "rendered", signature: "1".repeat(64) }],
+    deliverables: [{ path: `output/${archivedSlug}-v1.mp4`, role: "master", aspect: "9x16", state: "delivered" }],
+  });
+  writeJson(path.join(archivedDir, "reviews", "C01-independent.json"), {
+    scope: "C01",
+    role: "independent",
+    decision: "PASS",
+    signature: "2".repeat(64),
+  });
+  writeJson(path.join(archivedDir, "reviews", "C01-user.json"), {
+    scope: "C01",
+    role: "user",
+    decision: "APPROVED",
+    signature: "3".repeat(64), // common.py 组合签名，与 chunk.signature 不同
+  });
+
+  const archivedRes = await httpRequest(`${baseUrl}/api/projects/${archivedSlug}?refresh=1`);
+  assert.equal(archivedRes.status, 200);
+  assert.equal(archivedRes.json.project.pendingGates.length, 0, "已完结项目的组合哈希分段回执不得误标为待拍板");
+  assert.equal(archivedRes.json.project.status, "archived");
 });

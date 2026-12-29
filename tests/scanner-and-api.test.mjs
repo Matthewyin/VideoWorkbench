@@ -3003,8 +3003,78 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
     .filter((a) => a[0] === "agent" && a[1] === "launch");
   assert.equal(launches.length, 2);
   for (const call of launches) {
-    assert.match(call[call.indexOf("--prompt") + 1], /严禁设置 pendingGate: null 后裸停/);
+    const promptText = call[call.indexOf("--prompt") + 1];
+    assert.match(promptText, /严禁设置 pendingGate: null 后裸停/);
+    assert.match(promptText, /严禁把同一项变更拆成/);
+    assert.match(promptText, /合并为同一次门禁拍板/);
   }
+
+  // 4. 手动 blocked_resolution 阻塞态切换主控模型后自动恢复 running 并清理门禁
+  const manualBlockedSlug = "demo-manual-blocked-switch";
+  const manualBlockedDir = path.join(travelRoot, "projects", manualBlockedSlug);
+  const manualSid = "orca_session_id:bbbb2222-3333-4444-5555-666677778888";
+  writeJson(path.join(manualBlockedDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: manualBlockedSlug,
+    title: "手动阻塞接力片",
+    skill: "scenic-history-video",
+    status: "blocked",
+    currentStageLabel: "等待主人处理阻塞",
+    tracks: { main: { status: "blocked", stage: "等待主人处理阻塞" } },
+    pendingGate: {
+      gateId: "gate-manual-unblock-1",
+      kind: "blocked_resolution",
+      scope: "unblock",
+      title: "需要处理阻塞",
+      canonicalApproveText: "解除暂停继续推进",
+    },
+    lastRejectedGate: { scope: "unblock", note: "old" },
+    orca: { mode: "direct", sessionId: manualSid, hostId: "codex" },
+  });
+  await httpRequest(`${baseUrl}/api/projects?refresh=1`);
+  const manualSwitchRes = await httpRequest(`${baseUrl}/api/projects/${manualBlockedSlug}/session/switch-model`, {
+    method: "POST",
+    headers,
+    json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
+  });
+  assert.equal(manualSwitchRes.status, 200, JSON.stringify(manualSwitchRes.json));
+  const manualStateAfter = JSON.parse(fs.readFileSync(path.join(manualBlockedDir, ".workbench", "state.json"), "utf8"));
+  assert.equal(manualStateAfter.status, "running");
+  assert.equal(manualStateAfter.tracks.main.status, "running");
+  assert.equal(manualStateAfter.pendingGate, null);
+  assert.equal(manualStateAfter.lastRejectedGate, null);
+
+  // 5. 正常业务审片门禁 C01 切换主控模型时保留原 pendingGate 不误清
+  const bizGateSlug = "demo-biz-gate-switch";
+  const bizGateDir = path.join(travelRoot, "projects", bizGateSlug);
+  const bizGate = {
+    gateId: "gate-biz-c01",
+    kind: "engine_approval",
+    scope: "C01",
+    title: "审阅 C01",
+    canonicalApproveText: "同意按此预览继续",
+  };
+  writeJson(path.join(bizGateDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: bizGateSlug,
+    title: "业务门禁保留片",
+    skill: "scenic-history-video",
+    status: "needs_user",
+    currentStageLabel: "等待审阅 C01",
+    tracks: { main: { status: "needs_user", stage: "等待审阅 C01" } },
+    pendingGate: bizGate,
+    orca: { mode: "direct", sessionId: "orca_session_id:cccc3333-4444-5555-6666-777788889999", hostId: "codex" },
+  });
+  await httpRequest(`${baseUrl}/api/projects?refresh=1`);
+  const bizSwitchRes = await httpRequest(`${baseUrl}/api/projects/${bizGateSlug}/session/switch-model`, {
+    method: "POST",
+    headers,
+    json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
+  });
+  assert.equal(bizSwitchRes.status, 200, JSON.stringify(bizSwitchRes.json));
+  const bizStateAfter = JSON.parse(fs.readFileSync(path.join(bizGateDir, ".workbench", "state.json"), "utf8"));
+  assert.equal(bizStateAfter.status, "running");
+  assert.deepEqual(bizStateAfter.pendingGate, bizGate);
 });
 
 test("orphan idle stall detection promotes done session without pendingGate and clears on running subagent or retry", async (t) => {

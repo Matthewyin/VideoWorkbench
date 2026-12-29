@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const PM_WORKSPACE = process.env.WORKBENCH_PM_WORKSPACE || "folder:pm-workspace";
-export const PENDING_GATE_GUARD_LINE = "每轮需要停下等待主人确认、补充凭证、决定预算或处理阻塞时，必须在 .workbench/state.json 中写入非空的 pendingGate，严禁设置 pendingGate: null 后裸停。";
+export const PENDING_GATE_GUARD_LINE = "每轮需要停下等待主人确认、补充凭证、决定预算或处理阻塞时，必须在 .workbench/state.json 中写入非空的 pendingGate，严禁设置 pendingGate: null 后裸停；严禁把同一项变更拆成「选方向、审离线草案、隔离模拟、仅批预算不执行、批部署、批风险」等多轮纸面准备门禁，凡需调额或风险授权必须与实际生产生成合并为同一次门禁拍板，且默认批准句严禁写入「仅准备不执行」「不授权生成」等自我封锁词。";
 
 /**
  * 依据模型 ID、标签及路由描述推断底层 Provider 家族，供异构盲审去重展示。

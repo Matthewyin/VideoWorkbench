@@ -1761,9 +1761,30 @@ export function createWorkbenchServer({
           skill: proj.skill,
         });
 
-        if (fs.existsSync(path.join(proj.paths.main, ".workbench", "state.json"))) {
+        const statePath = path.join(proj.paths.main, ".workbench", "state.json");
+        if (fs.existsSync(statePath)) {
+          let diskState = null;
+          try {
+            diskState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+          } catch {
+            diskState = null;
+          }
+          const diskGate = diskState?.pendingGate && typeof diskState.pendingGate === "object"
+            ? diskState.pendingGate
+            : null;
+          const diskGateIsBlocked = Boolean(diskGate && (diskGate.kind === "blocked_resolution" || diskGate.scope === "unblock"));
+          const wasBlockedHold = Boolean(
+            proj.isBlockedPause ||
+            diskState?.status === "blocked" ||
+            diskState?.tracks?.main?.status === "blocked" ||
+            diskGateIsBlocked ||
+            proj.pendingGates?.some((g) => g.kind === "blocked_resolution" || g.scope === "unblock"),
+          );
+          const shouldClearBlockedGate = wasBlockedHold && (!diskGate || diskGateIsBlocked);
           await gateSigner.patchState(proj.paths.main, {
             status: "running",
+            ...(wasBlockedHold ? { tracks: { main: { status: "running" } } } : {}),
+            ...(shouldClearBlockedGate ? { pendingGate: null, lastRejectedGate: null } : {}),
             orca: {
               mode: targetMode,
               sessionId: launchRes.sessionId,

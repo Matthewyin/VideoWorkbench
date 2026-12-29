@@ -45,6 +45,11 @@ const MIME_TYPES = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".pdf": "application/pdf",
+  ".csv": "text/csv; charset=utf-8",
+  ".vtt": "text/vtt; charset=utf-8",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
@@ -62,6 +67,202 @@ const MIME_TYPES = {
 };
 
 const FORBIDDEN_MEDIA_RE = /(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|(?:回执|receipt|drafts?)(?:[-_][^/]*)?\.json$|\.key$|\.pem$)/i;
+const SAFE_UPLOAD_REL_RE = /^\.workbench\/uploads\/[A-Za-z0-9._-]+$/;
+const SAFE_CACHE_FRAME_REL_RE = /^\.workbench\/cache\/frames\/[A-Za-z0-9._-]+$/;
+
+const ATTACHMENT_IMAGE_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+const ATTACHMENT_DOC_MIME = {
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".pdf": "application/pdf",
+  ".json": "application/json",
+  ".csv": "text/csv",
+  ".srt": "text/plain",
+  ".vtt": "text/vtt",
+};
+const ATTACHMENT_ALLOWED_MIME = { ...ATTACHMENT_IMAGE_MIME, ...ATTACHMENT_DOC_MIME };
+const ATTACHMENT_MAX_FILES = 6;
+const ATTACHMENT_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const ATTACHMENT_MAX_BODY_BYTES = 36 * 1024 * 1024;
+const ATTACHMENT_MAX_REF_COUNT = 8;
+
+function isAllowedWorkbenchMedia(relPath) {
+  const normalized = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (normalized.includes("..")) return false;
+  if (!SAFE_UPLOAD_REL_RE.test(normalized) && !SAFE_CACHE_FRAME_REL_RE.test(normalized)) return false;
+  const base = path.posix.basename(normalized);
+  if (base.startsWith(".") || FORBIDDEN_MEDIA_RE.test(base)) return false;
+  return true;
+}
+
+function formatUploadTimestamp(date = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+
+function sanitizeUploadStem(rawName = "", fallback = "attachment") {
+  const base = path.basename(String(rawName || "").replace(/\\/g, "/"));
+  const ext = path.extname(base);
+  const stemRaw = ext ? base.slice(0, -ext.length) : base;
+  const cleaned = stemRaw
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function sanitizeSingleLine(val, maxLen = 160) {
+  return String(val ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLen);
+}
+
+function sanitizeFrameMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (raw.sourceRelPath) out.sourceRelPath = sanitizeSingleLine(raw.sourceRelPath, 240);
+  if (raw.mode) out.mode = sanitizeSingleLine(raw.mode, 32);
+  if (raw.aspect) out.aspect = sanitizeSingleLine(raw.aspect, 16);
+  if (Number.isFinite(Number(raw.fps)) && Number(raw.fps) > 0) out.fps = Number(raw.fps);
+  if (Number.isFinite(Number(raw.currentTimeSec)) && Number(raw.currentTimeSec) >= 0) {
+    out.currentTimeSec = +Number(raw.currentTimeSec).toFixed(3);
+  }
+  if (raw.localFrame != null && Number.isFinite(Number(raw.localFrame))) {
+    out.localFrame = Math.max(0, Math.round(Number(raw.localFrame)));
+  }
+  if (raw.globalFrame != null && Number.isFinite(Number(raw.globalFrame))) {
+    out.globalFrame = Math.max(0, Math.round(Number(raw.globalFrame)));
+  }
+  if (raw.chunkId) out.chunkId = sanitizeSingleLine(raw.chunkId, 48);
+  if (raw.shotId) out.shotId = sanitizeSingleLine(raw.shotId, 48);
+  if (raw.withRuler) out.withRuler = true;
+  if (raw.label) out.label = sanitizeSingleLine(raw.label, 120);
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function hasHeicFtypHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  if (buf.subarray(4, 8).toString("ascii") !== "ftyp") return false;
+  const brand = buf.subarray(8, 12).toString("ascii").toLowerCase();
+  return /^(heic|heix|hevc|hevx|heim|heis|hevm|hevs|mif1|msf1)$/.test(brand);
+}
+
+function formatFrameTimecode(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(Math.floor(s % 60)).padStart(2, "0");
+  const cs = String(Math.floor((s % 1) * 100)).padStart(2, "0");
+  return `${mm}:${ss}.${cs}`;
+}
+
+function resolveProjectAttachments(projectRoot, rawAttachments) {
+  if (rawAttachments === undefined || rawAttachments === null) return { ok: true, items: [] };
+  if (!Array.isArray(rawAttachments)) return { ok: false, error: "invalid_attachments" };
+  if (rawAttachments.length === 0) return { ok: true, items: [] };
+  if (rawAttachments.length > ATTACHMENT_MAX_REF_COUNT) {
+    return { ok: false, error: "too_many_attachments" };
+  }
+  const uploadsDir = path.join(projectRoot, ".workbench", "uploads");
+  let uploadsReal = null;
+  try {
+    const dirStat = fs.lstatSync(uploadsDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return { ok: false, error: "attachment_path_forbidden" };
+    }
+    uploadsReal = fs.realpathSync(uploadsDir);
+  } catch {
+    return { ok: false, error: "attachment_not_found" };
+  }
+
+  const items = [];
+  for (const raw of rawAttachments) {
+    const relPath = String(raw?.relPath || "").trim().replace(/\\/g, "/");
+    if (!SAFE_UPLOAD_REL_RE.test(relPath) || relPath.includes("..")) {
+      return { ok: false, error: "attachment_path_forbidden" };
+    }
+    const fileName = path.posix.basename(relPath);
+    if (fileName.startsWith(".") || FORBIDDEN_MEDIA_RE.test(fileName)) {
+      return { ok: false, error: "attachment_path_forbidden" };
+    }
+    const ext = path.posix.extname(fileName).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(ATTACHMENT_ALLOWED_MIME, ext)) {
+      return { ok: false, error: "unsupported_attachment_type" };
+    }
+    const absCandidate = path.join(projectRoot, relPath);
+    let st;
+    try {
+      st = fs.lstatSync(absCandidate);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { ok: false, error: "attachment_path_forbidden" };
+      }
+    } catch {
+      return { ok: false, error: "attachment_not_found" };
+    }
+    const absReal = fs.realpathSync(absCandidate);
+    if (!isSubPath(uploadsReal, absReal)) {
+      return { ok: false, error: "attachment_path_forbidden" };
+    }
+    const kind = raw?.kind === "canvas_frame" ? "canvas_frame" : "upload";
+    const originalName = raw?.originalName ? sanitizeSingleLine(raw.originalName, 120) : fileName;
+    const frameMeta = sanitizeFrameMeta(raw?.frameMeta);
+    items.push({
+      fileName,
+      originalName,
+      relPath,
+      absPath: absReal,
+      mimeType: ATTACHMENT_ALLOWED_MIME[ext],
+      sizeBytes: st.size,
+      isImage: Boolean(ATTACHMENT_IMAGE_MIME[ext]),
+      kind,
+      frameMeta,
+    });
+  }
+  return { ok: true, items };
+}
+
+function formatAttachmentPromptBlock(resolvedAttachments = []) {
+  if (!Array.isArray(resolvedAttachments) || resolvedAttachments.length === 0) return "";
+  const lines = [];
+  resolvedAttachments.forEach((item, idx) => {
+    const k = idx + 1;
+    if (item.kind === "canvas_frame") {
+      const fm = item.frameMeta || {};
+      const parts = [
+        `[画布抓帧 #${k}] 产物：${fm.sourceRelPath || "当前画布"}（${fm.aspect || fm.mode || "默认"}）`,
+      ];
+      if (fm.currentTimeSec != null) parts.push(`时间码：${formatFrameTimecode(fm.currentTimeSec)}`);
+      if (fm.localFrame != null) parts.push(`段内帧：F${fm.localFrame}`);
+      if (fm.globalFrame != null) parts.push(`全局帧：F${fm.globalFrame}`);
+      if (fm.chunkId) parts.push(`分段：${fm.chunkId}`);
+      if (fm.shotId) parts.push(`镜号：${fm.shotId}`);
+      if (fm.withRuler) parts.push("已叠五分区甜区标尺");
+      lines.push(parts.join("｜"));
+      lines.push(`  截图路径：${item.absPath}（请先用读图工具查看该帧截图再定位修改）`);
+    } else {
+      lines.push(`[主人附件 #${k}] 文件：${item.originalName || item.fileName}｜路径：${item.absPath}（请先用读图/读文件工具读取该文件）`);
+    }
+  });
+  return `\n\n${lines.join("\n")}`;
+}
+
+function summarizeAttachmentsForEvent(resolvedAttachments = []) {
+  return resolvedAttachments.map((a) => ({
+    fileName: a.fileName,
+    originalName: a.originalName || a.fileName,
+    relPath: a.relPath,
+    kind: a.kind,
+    isImage: a.isImage,
+    sizeBytes: a.sizeBytes,
+    ...(a.frameMeta ? { frameMeta: a.frameMeta } : {}),
+  }));
+}
 
 function sendJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
@@ -932,22 +1133,36 @@ export function createWorkbenchServer({
     return false;
   }
 
-  function resolveAuthorizedTarget(rootKey, relPath, scanned) {
+  function resolveAuthorizedTarget(rootKey, relPath, scanned, { allowWorkbenchMedia = false } = {}) {
     if (!rootKey || !relPath) return { ok: false, status: 400, error: "missing_params" };
-    if (isPathForbidden(relPath)) return { ok: false, status: 403, error: "forbidden_path" };
+    const wbMediaAllowed = allowWorkbenchMedia && isAllowedWorkbenchMedia(relPath);
+    if (!wbMediaAllowed && isPathForbidden(relPath)) return { ok: false, status: 403, error: "forbidden_path" };
 
     const baseDir = resolveRootForMedia(rootKey, scanned);
     if (!baseDir) return { ok: false, status: 404, error: "root_not_found" };
 
     const candidate = path.resolve(baseDir, relPath);
     if (!fs.existsSync(candidate)) return { ok: false, status: 404, error: "file_not_found" };
+    if (wbMediaAllowed) {
+      try {
+        const lst = fs.lstatSync(candidate);
+        if (lst.isSymbolicLink() || !lst.isFile()) return { ok: false, status: 403, error: "forbidden_path" };
+      } catch {
+        return { ok: false, status: 404, error: "file_not_found" };
+      }
+    }
     const baseReal = fs.realpathSync(baseDir);
     const targetReal = fs.realpathSync(candidate);
 
     if (!isSubPath(baseReal, targetReal) || !isContainedInWatchedRoots(targetReal, scanned)) {
       return { ok: false, status: 403, error: "path_outside_whitelist" };
     }
-    if (isPathForbidden(path.basename(targetReal)) || isPathForbidden(path.relative(baseReal, targetReal))) {
+    const finalRel = path.relative(baseReal, targetReal).replace(/\\/g, "/");
+    if (wbMediaAllowed) {
+      if (!isAllowedWorkbenchMedia(finalRel)) {
+        return { ok: false, status: 403, error: "forbidden_sensitive_file" };
+      }
+    } else if (isPathForbidden(path.basename(targetReal)) || isPathForbidden(finalRel)) {
       return { ok: false, status: 403, error: "forbidden_sensitive_file" };
     }
     return { ok: true, baseDir, baseReal, targetReal };
@@ -1377,12 +1592,133 @@ export function createWorkbenchServer({
         });
       }
 
+      // 5b. POST /api/projects/:slug/attachments（上传图片、审片文稿或画布抓帧至 .workbench/uploads/）
+      const attachMatch = /^\/api\/projects\/([^/]+)\/attachments$/.exec(pathname);
+      if (req.method === "POST" && attachMatch) {
+        const slug = attachMatch[1];
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
+        if (proj.readOnlyLegacy) {
+          logServerError(req, pathname, 400, slug, "legacy_project_read_only");
+          return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        }
+        const body = await readJsonBody(req, ATTACHMENT_MAX_BODY_BYTES);
+        const files = body?.files;
+        if (!Array.isArray(files) || files.length === 0) {
+          return sendJson(res, 400, { ok: false, error: "invalid_attachments" });
+        }
+        if (files.length > ATTACHMENT_MAX_FILES) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "too_many_attachments",
+            message: `单次最多上传 ${ATTACHMENT_MAX_FILES} 个附件`,
+          });
+        }
+
+        const prepared = [];
+        for (const f of files) {
+          if (!f || typeof f !== "object") {
+            return sendJson(res, 400, { ok: false, error: "invalid_attachments" });
+          }
+          const origName = sanitizeSingleLine(f.name || "attachment", 120);
+          const rawExt = path.extname(path.basename(origName.replace(/\\/g, "/"))).toLowerCase();
+          if (!rawExt || !Object.prototype.hasOwnProperty.call(ATTACHMENT_ALLOWED_MIME, rawExt)) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: "unsupported_attachment_type",
+              message: `不支持的文件类型：${rawExt || origName}`,
+            });
+          }
+          const b64 = String(f.dataBase64 || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+          if (!b64) {
+            return sendJson(res, 400, { ok: false, error: "empty_attachment" });
+          }
+          const buf = Buffer.from(b64, "base64");
+          if (buf.length === 0) {
+            return sendJson(res, 400, { ok: false, error: "empty_attachment" });
+          }
+          if (buf.length > ATTACHMENT_MAX_FILE_BYTES) {
+            return sendJson(res, 413, {
+              ok: false,
+              error: "payload_too_large",
+              message: "单个附件解码后不能超过 20 MB",
+            });
+          }
+          const kind = f.kind === "canvas_frame" ? "canvas_frame" : "upload";
+          prepared.push({
+            origName,
+            ext: rawExt,
+            buf,
+            kind,
+            frameMeta: sanitizeFrameMeta(f.frameMeta),
+          });
+        }
+
+        const wbDir = path.join(proj.paths.main, ".workbench");
+        const uploadsDir = path.join(wbDir, "uploads");
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        if (fs.lstatSync(wbDir).isSymbolicLink() || fs.lstatSync(uploadsDir).isSymbolicLink()) {
+          return sendJson(res, 403, { ok: false, error: "attachment_path_forbidden" });
+        }
+
+        const ts = formatUploadTimestamp();
+        const savedList = [];
+        for (const item of prepared) {
+          const rand = crypto.randomBytes(3).toString("hex");
+          const stem = sanitizeUploadStem(item.origName, item.kind === "canvas_frame" ? "frame" : "attachment");
+          let fileName = `${ts}-${rand}-${stem}${item.ext}`;
+          let ext = item.ext;
+          let fullPath = path.join(uploadsDir, fileName);
+          fs.writeFileSync(fullPath, item.buf, { mode: 0o644 });
+
+          // 桌面端无法解码 HEIC/HEIF 时，借助 macOS 内置 sips 兜底转为 JPEG 便于缩略图预览与读图
+          if ((ext === ".heic" || ext === ".heif") && hasHeicFtypHeader(item.buf) && fs.existsSync("/usr/bin/sips")) {
+            const jpgName = `${ts}-${rand}-${stem}.jpg`;
+            const jpgPath = path.join(uploadsDir, jpgName);
+            try {
+              execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", fullPath, "--out", jpgPath], {
+                timeout: 15000,
+                stdio: "ignore",
+              });
+              if (fs.existsSync(jpgPath) && fs.statSync(jpgPath).size > 0) {
+                try { fs.unlinkSync(fullPath); } catch { /* 忽略清理异常 */ }
+                fileName = jpgName;
+                ext = ".jpg";
+                fullPath = jpgPath;
+              }
+            } catch {
+              try { if (fs.existsSync(jpgPath)) fs.unlinkSync(jpgPath); } catch { /* 忽略清理异常 */ }
+            }
+          }
+
+          const relPath = `.workbench/uploads/${fileName}`;
+          const finalStat = fs.statSync(fullPath);
+          savedList.push({
+            fileName,
+            originalName: item.origName,
+            relPath,
+            previewUrl: `/api/media?root=${encodeURIComponent(slug)}&path=${encodeURIComponent(relPath)}`,
+            mimeType: ATTACHMENT_ALLOWED_MIME[ext],
+            sizeBytes: finalStat.size,
+            isImage: Boolean(ATTACHMENT_IMAGE_MIME[ext]),
+            kind: item.kind,
+            frameMeta: item.frameMeta,
+          });
+        }
+
+        return sendJson(res, 200, { ok: true, attachments: savedList });
+      }
+
       // 6. POST /api/projects/:slug/gates/decide
       const decideMatch = /^\/api\/projects\/([^/]+)\/gates\/decide$/.exec(pathname);
       if (req.method === "POST" && decideMatch) {
         const slug = decideMatch[1];
         const body = await readJsonBody(req);
-        const { scope, action, note, decisionText, selectedOption, selectedModel, inputsJson, signature } = body;
+        const { scope, action, note, decisionText, selectedOption, selectedModel, inputsJson, signature, attachments: rawAttachments } = body;
         if (!scope || !action) {
           logServerError(req, pathname, 400, slug, "missing_scope_or_action");
           return sendJson(res, 400, { ok: false, error: "missing_scope_or_action" });
@@ -1402,12 +1738,21 @@ export function createWorkbenchServer({
 
         const projectDir = proj.paths.main;
         const sessionId = proj.orca?.sessionId || null;
+        const attRes = resolveProjectAttachments(projectDir, rawAttachments);
+        if (!attRes.ok) {
+          logServerError(req, pathname, 400, slug, attRes.error);
+          return sendJson(res, 400, { ok: false, error: attRes.error });
+        }
+        const resolvedAttachments = attRes.items;
+        const attachmentBlock = formatAttachmentPromptBlock(resolvedAttachments);
+        const eventAttachments = resolvedAttachments.length > 0 ? summarizeAttachmentsForEvent(resolvedAttachments) : null;
 
         if (action === "unblock" || (scope === "unblock" && (action === "resume_handoff" || action === "approve"))) {
           const cleanNote = String(note || "").trim();
-          const msg = cleanNote
+          const msgBase = cleanNote
             ? `【解除暂停 · 下一步指令】${cleanNote}`
             : "【解除暂停 · 继续推进】请从当前暂停节点继续推进下一步；若需我确认预算、核销旧单或选择方案，请直接在 .workbench/state.json 挂出明确的 pendingGate 供我在工作台拍板，切勿置空 pendingGate 裸停。";
+          const msg = `${msgBase}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
             sendRes = await orcaBridge.sendMessage(sessionId, msg);
@@ -1419,9 +1764,9 @@ export function createWorkbenchServer({
           }
           appendDecisionRow(projectDir, {
             scope: "unblock",
-            decision: msg,
+            decision: msgBase,
             decider: "user (workbench)",
-            note: "unblocked",
+            note: eventAttachments ? `unblocked (含 ${eventAttachments.length} 个附件)` : "unblocked",
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
             await gateSigner.patchState(projectDir, {
@@ -1433,6 +1778,7 @@ export function createWorkbenchServer({
             await gateSigner.recordEvent(projectDir, "gate_unblocked", {
               note: cleanNote || null,
               sessionMessage: msg,
+              ...(eventAttachments ? { attachments: eventAttachments } : {}),
             });
           }
           sessionIdleMap.delete(slug);
@@ -1448,7 +1794,7 @@ export function createWorkbenchServer({
           const rawDecision = String(decisionText || matchedGate?.canonicalApproveText || "").trim();
           const displayPhrase = rawDecision || enginePhrase;
           const cleanNote = String(note || "").trim();
-          const sessionMsg = cleanNote ? `【自定义确认 · ${scope}】${cleanNote}` : displayPhrase;
+          const sessionMsg = `${cleanNote ? `【自定义确认 · ${scope}】${cleanNote}` : displayPhrase}${attachmentBlock}`;
           const signNote = cleanNote
             ? (displayPhrase !== enginePhrase ? `${displayPhrase}；补充说明：${cleanNote}` : cleanNote)
             : (displayPhrase !== enginePhrase ? displayPhrase : "");
@@ -1514,7 +1860,9 @@ export function createWorkbenchServer({
               ref: refId,
               decisionText: enginePhrase,
               ...(displayPhrase !== enginePhrase ? { displayPhrase } : {}),
-              ...(cleanNote ? { note: cleanNote, sessionMessage: sessionMsg } : {}),
+              ...(cleanNote ? { note: cleanNote } : {}),
+              ...(cleanNote || eventAttachments ? { sessionMessage: sessionMsg } : {}),
+              ...(eventAttachments ? { attachments: eventAttachments } : {}),
             });
           }
 
@@ -1524,7 +1872,7 @@ export function createWorkbenchServer({
 
         if (action === "reject") {
           const cleanNote = String(note || "").trim();
-          if (!cleanNote) {
+          if (!cleanNote && resolvedAttachments.length === 0) {
             logServerError(req, pathname, 400, slug, "reject_note_required");
             return sendJson(res, 400, {
               ok: false,
@@ -1532,7 +1880,9 @@ export function createWorkbenchServer({
               message: "打回返修必须填写镜号或具体修改意见",
             });
           }
-          const reworkText = `【打回返修 · ${scope}】${cleanNote}`;
+          const reworkLead = cleanNote || "请查看附带的画面/文件并据此返修。";
+          const reworkSummary = `【打回返修 · ${scope}】${reworkLead}`;
+          const reworkText = `${reworkSummary}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
             sendRes = await orcaBridge.sendMessage(sessionId, reworkText);
@@ -1544,9 +1894,9 @@ export function createWorkbenchServer({
           }
           appendDecisionRow(projectDir, {
             scope,
-            decision: reworkText,
+            decision: reworkSummary,
             decider: "user (workbench)",
-            note: "rejected",
+            note: eventAttachments ? `rejected (含 ${eventAttachments.length} 个附件)` : "rejected",
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
             const matchedGate = (proj.pendingGates || []).find((g) => g.scope === scope) || null;
@@ -1562,19 +1912,20 @@ export function createWorkbenchServer({
               lastRejectedGate: {
                 scope,
                 gateId: rejectedGateId,
-                note: cleanNote,
+                note: reworkLead,
                 signature: rejectedSig,
                 rejectedAt,
               },
               rejectedScopes: {
-                [scope]: { signature: rejectedSig, note: cleanNote, rejectedAt },
+                [scope]: { signature: rejectedSig, note: reworkLead, rejectedAt },
               },
             });
             await gateSigner.recordEvent(projectDir, "gate_rejected", {
               scope,
               gateId: rejectedGateId,
-              note: cleanNote,
+              note: reworkLead,
               rejectedAt,
+              ...(eventAttachments ? { attachments: eventAttachments } : {}),
             });
           }
           scheduleRefreshBroadcast("gate_rejected");
@@ -1584,7 +1935,7 @@ export function createWorkbenchServer({
         if (action === "select_option" || action === "resume_handoff") {
           const isCustom = action === "select_option" && Boolean(body.customMode === true || selectedOption === "__custom__");
           const cleanNote = String(note || "").trim();
-          if (isCustom && !cleanNote) {
+          if (isCustom && !cleanNote && resolvedAttachments.length === 0) {
             logServerError(req, pathname, 400, slug, "custom_note_required");
             return sendJson(res, 400, {
               ok: false,
@@ -1593,11 +1944,12 @@ export function createWorkbenchServer({
             });
           }
           // 自定义模式强制忽略任何预设模型或选项字段，避免指令冲突
-          const msg = isCustom
-            ? `【自定义指定 · ${scope}】${cleanNote}`
+          const msgBase = isCustom
+            ? `【自定义指定 · ${scope}】${cleanNote || "请查看附带的画面/文件并按此方案执行。"}`
             : action === "select_option"
               ? `【选择确认 · ${scope}】${selectedOption || ""} ${selectedModel ? JSON.stringify(selectedModel) : ""} ${note || ""}`.trim()
               : `【已完成接力 · ${scope}】继续执行。${note || ""}`.trim();
+          const msg = `${msgBase}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
             sendRes = await orcaBridge.sendMessage(sessionId, msg);
@@ -1609,7 +1961,7 @@ export function createWorkbenchServer({
           }
           appendDecisionRow(projectDir, {
             scope,
-            decision: msg,
+            decision: msgBase,
             decider: "user (workbench)",
             note: isCustom ? "custom" : (selectedOption || ""),
           });
@@ -1619,8 +1971,8 @@ export function createWorkbenchServer({
               projectDir,
               action,
               isCustom
-                ? { scope, customMode: true, note: cleanNote }
-                : { scope, selectedOption, selectedModel, note },
+                ? { scope, customMode: true, note: cleanNote, ...(eventAttachments ? { attachments: eventAttachments } : {}) }
+                : { scope, selectedOption, selectedModel, note, ...(eventAttachments ? { attachments: eventAttachments } : {}) },
             );
           }
           scheduleRefreshBroadcast(action);
@@ -1659,6 +2011,60 @@ export function createWorkbenchServer({
         sessionIdleMap.delete(slug);
         lastSessionMessageAtMap.set(slug, Date.now());
         return sendJson(res, 200, sendRes);
+      }
+
+      // 7a. POST /api/projects/:slug/session/message（轻量发消息/传图/附带画布帧给主控）
+      const sessionMsgMatch = /^\/api\/projects\/([^/]+)\/session\/message$/.exec(pathname);
+      if (req.method === "POST" && sessionMsgMatch) {
+        const slug = sessionMsgMatch[1];
+        const body = await readJsonBody(req);
+        const scanned = refreshScan({ force: false });
+        const proj = scanned.detailsBySlug.get(slug);
+        if (!proj) {
+          logServerError(req, pathname, 404, slug, "project_not_found");
+          return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        }
+        if (proj.readOnlyLegacy) {
+          logServerError(req, pathname, 400, slug, "legacy_project_read_only");
+          return sendJson(res, 400, { ok: false, error: "legacy_project_read_only" });
+        }
+        const sessionId = proj.orca?.sessionId || null;
+        if (!sessionId) {
+          logServerError(req, pathname, 400, slug, "no_active_session");
+          return sendJson(res, 400, { ok: false, error: "no_active_session", message: "该项目尚未绑定活跃的主控会话" });
+        }
+        const attRes = resolveProjectAttachments(proj.paths.main, body?.attachments);
+        if (!attRes.ok) {
+          logServerError(req, pathname, 400, slug, attRes.error);
+          return sendJson(res, 400, { ok: false, error: attRes.error });
+        }
+        const cleanText = String(body?.text || "").trim();
+        if (!cleanText && attRes.items.length === 0) {
+          logServerError(req, pathname, 400, slug, "message_empty");
+          return sendJson(res, 400, { ok: false, error: "message_empty", message: "请输入消息或先附带画面/文件" });
+        }
+        const lead = cleanText || "请查看附带的画面/文件并按此跟进处理。";
+        const fullMessage = `${lead}${formatAttachmentPromptBlock(attRes.items)}`;
+        const sendRes = await orcaBridge.sendMessage(sessionId, fullMessage);
+        if (!sendRes.ok) {
+          const errMsg = sendRes.error || "orca_send_failed";
+          logServerError(req, pathname, 502, slug, errMsg);
+          return sendJson(res, 502, { ok: false, error: errMsg });
+        }
+        await gateSigner.recordEvent(proj.paths.main, "owner_message", {
+          sessionId,
+          text: cleanText,
+          lead,
+          attachments: summarizeAttachmentsForEvent(attRes.items),
+          receiptId: sendRes.receiptId || null,
+        });
+        sessionIdleMap.delete(slug);
+        lastSessionMessageAtMap.set(slug, Date.now());
+        return sendJson(res, 200, {
+          ok: true,
+          requestId: sendRes.receiptId || null,
+          sentAttachmentsCount: attRes.items.length,
+        });
       }
 
       // 7b. POST /api/projects/:slug/session/retry（手动一键唤醒原会话）
@@ -1891,7 +2297,7 @@ export function createWorkbenchServer({
         const rootKey = reqUrl.searchParams.get("root") || "";
         const relPath = reqUrl.searchParams.get("path") || "";
         const scanned = refreshScan({ force: false });
-        const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned);
+        const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned, { allowWorkbenchMedia: true });
         if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
         const { baseReal, targetReal } = resolved;
         if (/\.html?$/i.test(targetReal)) {

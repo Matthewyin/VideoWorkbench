@@ -3427,3 +3427,338 @@ test("右栏跨厂商异构盲审流与 budgets.gflow 点数预算台账渲染�
   assert.match(gflowHtml, /42 \+ 12 待核 \/ 200 点/);
   assert.match(gflowHtml, /预计动态 159 点 · 跨片总限 350 点 · 余额快照 24,958 点/);
 });
+
+test("item 382：附件上传、画布抓帧元数据、/api/media 安全放行、gates/decide 签批零污染与 session/message 直发", async () => {
+  const tmp = fixtureDir("wb-attach-");
+  const travelRoot = path.join(tmp, "travel");
+  const videoRoot = path.join(tmp, "video");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(videoRoot, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+  const projDir = path.join(travelRoot, "projects", "bell-demo");
+  fs.mkdirSync(path.join(projDir, "chunks", "C02"), { recursive: true });
+  fs.mkdirSync(path.join(projDir, "reviews"), { recursive: true });
+
+  // 构造满足 wb_sign.py 自动签名校验的真实分段文件与 hash
+  const previewBuf = Buffer.from("fake-c02-preview-bytes");
+  const outputBuf = Buffer.from("fake-c02-output-bytes");
+  const boardBuf = Buffer.from("fake-c02-board-bytes");
+  const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+  fs.writeFileSync(path.join(projDir, "chunks", "C02", "preview.mp4"), previewBuf);
+  fs.writeFileSync(path.join(projDir, "chunks", "C02", "output.mp4"), outputBuf);
+  fs.writeFileSync(path.join(projDir, "chunks", "C02", "board.png"), boardBuf);
+
+  const chunkSig = crypto.createHash("sha256").update("bell-demo-C02-sig").digest("hex");
+  const manifestObj = {
+    schema: 1,
+    profile: "scenic",
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    chunks: [
+      {
+        id: "C02",
+        start: 1841,
+        end: 2843,
+        signature: chunkSig,
+        preview: { path: "chunks/C02/preview.mp4", sha256: sha(previewBuf) },
+        output: { path: "chunks/C02/output.mp4", sha256: sha(outputBuf) },
+        board: { path: "chunks/C02/board.png", sha256: sha(boardBuf) },
+        shots: [{ shotId: "S07", frameStart: 2200, frameEnd: 2300 }],
+      },
+    ],
+    total_frames: 2843,
+  };
+  writeJson(path.join(projDir, "render-manifest.json"), manifestObj);
+  writeJson(path.join(projDir, "scenic.json"), { slug: "bell-demo", title: "钟楼测试" });
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "bell-demo",
+    title: "钟楼测试",
+    skill: "scenic-history-video",
+    status: "needs_user",
+    orca: {
+      sessionId: "orca_session_id:bbbb1111-2222-3333-4444-555566667777",
+      chatId: "bbbb1111-2222-3333-4444-555566667777",
+    },
+    pendingGate: {
+      gateId: "gate-bell-demo-C02",
+      kind: "engine_approval",
+      scope: "C02",
+      title: "C02 预览待拍板",
+      canonicalApproveText: "同意按此预览继续",
+    },
+  });
+  fs.writeFileSync(path.join(projDir, ".env"), "SECRET_KEY=top-secret");
+
+  // 无绑定会话的现代项目（验证 400 no_active_session）
+  const unboundDir = path.join(travelRoot, "projects", "unbound-demo");
+  writeJson(path.join(unboundDir, "scenic.json"), { slug: "unbound-demo", title: "未绑定项目" });
+  writeJson(path.join(unboundDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug: "unbound-demo",
+    title: "未绑定项目",
+    skill: "scenic-history-video",
+    status: "running",
+    orca: {},
+  });
+
+  // 只读历史旧片
+  const legacyDir = path.join(videoRoot, "legacy-demo");
+  fs.mkdirSync(path.join(legacyDir, "output"), { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, "output", "demo.mp4"), Buffer.from("legacy-mp4"));
+
+  const frozenHashesBefore = {
+    manifest: sha(fs.readFileSync(path.join(projDir, "render-manifest.json"))),
+    scenic: sha(fs.readFileSync(path.join(projDir, "scenic.json"))),
+    preview: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "preview.mp4"))),
+    output: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "output.mp4"))),
+    board: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "board.png"))),
+  };
+
+  // 1x1 合法 PNG
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  const prevOrca = process.env.WORKBENCH_ORCA_BIN;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([
+    { path: travelRoot, kind: "travel", external: true },
+    { path: videoRoot, kind: "video", external: false },
+  ]);
+  process.env.WORKBENCH_ORCA_BIN = stubPath;
+
+  const app = createWorkbenchServer({ dataDir, host: "127.0.0.1", port: 0, orcaBin: stubPath });
+  const addr = await app.listen();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  try {
+    // 1. 校验 scanner 暴露分段帧区间与镜头表
+    const detail = await httpRequest(`${baseUrl}/api/projects/bell-demo`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.project.chunkRanges.length, 1);
+    assert.equal(detail.json.project.chunkRanges[0].id, "C02");
+    assert.equal(detail.json.project.chunkRanges[0].frameStart, 1841);
+    assert.equal(detail.json.project.chunkRanges[0].frameEnd, 2843);
+    assert.equal(detail.json.project.chunkRanges[0].previewRelPath, "chunks/C02/preview.mp4");
+    assert.equal(detail.json.project.shots[0].shotId, "S07");
+
+    // 2. 上传拒绝危险后缀与只读旧片
+    for (const badName of ["xss.html", "icon.svg", "run.sh", "script.js", "hack.mjs", "env.env"]) {
+      const badRes = await httpRequest(`${baseUrl}/api/projects/bell-demo/attachments`, {
+        method: "POST",
+        headers,
+        json: { files: [{ name: badName, mimeType: "text/plain", dataBase64: Buffer.from("x").toString("base64") }] },
+      });
+      assert.equal(badRes.status, 400, `${badName} 应被拒绝`);
+      assert.equal(badRes.json.error, "unsupported_attachment_type");
+    }
+    const legacyUpload = await httpRequest(`${baseUrl}/api/projects/legacy-demo/attachments`, {
+      method: "POST",
+      headers,
+      json: { files: [{ name: "a.png", mimeType: "image/png", dataBase64: tinyPngBase64 }] },
+    });
+    assert.equal(legacyUpload.status, 400);
+    assert.equal(legacyUpload.json.error, "legacy_project_read_only");
+
+    // 3. 合法上传画布抓帧 PNG + 普通图片/文稿 + 短假 HEIC（优雅降级不崩溃）
+    const upRes = await httpRequest(`${baseUrl}/api/projects/bell-demo/attachments`, {
+      method: "POST",
+      headers,
+      json: {
+        files: [
+          {
+            name: "canvas-C02-F2213.png",
+            mimeType: "image/png",
+            dataBase64: tinyPngBase64,
+            kind: "canvas_frame",
+            frameMeta: {
+              sourceRelPath: "chunks/C02/preview.mp4",
+              mode: "video",
+              aspect: "9x16",
+              fps: 30,
+              currentTimeSec: 12.4,
+              localFrame: 372,
+              globalFrame: 2213,
+              chunkId: "C02",
+              shotId: "S07",
+              withRuler: true,
+            },
+          },
+          {
+            name: "参考图_屋脊.png",
+            mimeType: "image/png",
+            dataBase64: tinyPngBase64,
+            kind: "upload",
+          },
+          {
+            name: "校对意见.md",
+            mimeType: "text/markdown",
+            dataBase64: Buffer.from("# 修改清单\n- 第 3 句慢半拍\n").toString("base64"),
+            kind: "upload",
+          },
+          {
+            name: "photo.heic",
+            mimeType: "image/heic",
+            dataBase64: Buffer.from("short-heic-stub").toString("base64"),
+            kind: "upload",
+          },
+        ],
+      },
+    });
+    assert.equal(upRes.status, 200);
+    assert.equal(upRes.json.attachments.length, 4);
+    const [frameAtt, refImgAtt, docAtt] = upRes.json.attachments;
+    assert.match(frameAtt.relPath, /^\.workbench\/uploads\/\d{8}-\d{6}-[0-9a-f]{6}-canvas-C02-F2213\.png$/);
+    assert.equal(frameAtt.isImage, true);
+    assert.equal(frameAtt.kind, "canvas_frame");
+    assert.equal(frameAtt.frameMeta.globalFrame, 2213);
+    assert.equal(docAtt.isImage, false);
+    assert.equal(fs.existsSync(path.join(projDir, frameAtt.relPath)), true);
+
+    // 4. /api/media 可预览上传图，但仍严格拦截 .env、.workbench/state.json 与 events.jsonl
+    const previewRes = await httpGet(`${baseUrl}${frameAtt.previewUrl}`);
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.headers["content-type"], "image/png");
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=bell-demo&path=.env`)).status, 403);
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=bell-demo&path=.workbench/state.json`)).status, 403);
+    assert.equal((await httpGet(`${baseUrl}/api/media?root=bell-demo&path=.workbench/events.jsonl`)).status, 403);
+
+    // 5. 冻结文件哈希零污染
+    const frozenHashesAfter = {
+      manifest: sha(fs.readFileSync(path.join(projDir, "render-manifest.json"))),
+      scenic: sha(fs.readFileSync(path.join(projDir, "scenic.json"))),
+      preview: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "preview.mp4"))),
+      output: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "output.mp4"))),
+      board: sha(fs.readFileSync(path.join(projDir, "chunks", "C02", "board.png"))),
+    };
+    assert.deepEqual(frozenHashesAfter, frozenHashesBefore);
+
+    // 6. 伪造越界路径被 400 拦截
+    for (const forgedRel of [
+      ".workbench/uploads/../../scenic.json",
+      "../unbound-demo/.workbench/state.json",
+      ".workbench/state.json",
+    ]) {
+      const forgedGate = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
+        method: "POST",
+        headers,
+        json: { scope: "C02", action: "reject", note: "测试", attachments: [{ relPath: forgedRel }] },
+      });
+      assert.equal(forgedGate.status, 400, `伪造路径 ${forgedRel} 应返回 400`);
+      assert.equal(forgedGate.json.error, "attachment_path_forbidden");
+    }
+
+    // 7. reject 无文字无附件仍返回 400 reject_note_required
+    const emptyRej = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
+      method: "POST",
+      headers,
+      json: { scope: "C02", action: "reject", note: "  ", attachments: [] },
+    });
+    assert.equal(emptyRej.status, 400);
+    assert.equal(emptyRej.json.error, "reject_note_required");
+
+    // 8. approve 携带抓帧与上传附件：wb_sign.py 落签 100% 通过且 Orca 消息含帧坐标与绝对路径
+    const approveRes = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
+      method: "POST",
+      headers,
+      json: {
+        gateId: "gate-bell-demo-C02",
+        scope: "C02",
+        action: "approve",
+        attachments: [frameAtt, refImgAtt],
+      },
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.ok, true);
+
+    const userReceipt = JSON.parse(fs.readFileSync(path.join(projDir, "reviews", "C02-user.json"), "utf8"));
+    assert.equal(userReceipt.decision, "APPROVED");
+    // 确保 wb_sign.py 的原始决定句未被附件路径污染，且 verify 通过
+    const userMdFirstLine = fs.readFileSync(path.join(projDir, "reviews", "C02-user.md"), "utf8").split("\n")[0];
+    assert.equal(userMdFirstLine, "同意按此预览继续");
+    const verifyOut = execFileSync("python3", ["scripts/wb_sign.py", "verify", "--project", projDir, "--scope", "C02", "--role", "user"], { encoding: "utf8" });
+    assert.equal(JSON.parse(verifyOut).ok, true);
+
+    const callsAfterApprove = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+    const approveSend = callsAfterApprove.filter((a) => a[0] === "agent" && a[1] === "send").at(-1);
+    assert.ok(approveSend);
+    const approveMsg = approveSend[3];
+    assert.match(approveMsg, /^同意按此预览继续/);
+    assert.match(approveMsg, /\[画布抓帧 #1\]/);
+    assert.match(approveMsg, /全局帧：F2213/);
+    assert.match(approveMsg, /段内帧：F372/);
+    assert.match(approveMsg, /分段：C02/);
+    assert.match(approveMsg, /镜号：S07/);
+    assert.match(approveMsg, /已叠五分区甜区标尺/);
+    assert.ok(approveMsg.includes(path.join(fs.realpathSync(projDir), frameAtt.relPath)));
+    assert.match(approveMsg, /\[主人附件 #2\]/);
+    assert.match(approveMsg, /参考图_屋脊\.png/);
+
+    // 9. reject 仅附带画布帧不填文字也可发出
+    const rejWithFrame = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
+      method: "POST",
+      headers,
+      json: { scope: "C02", action: "reject", note: "", attachments: [frameAtt] },
+    });
+    assert.equal(rejWithFrame.status, 200);
+    const rejSend = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args)
+      .filter((a) => a[0] === "agent" && a[1] === "send").at(-1);
+    assert.match(rejSend[3], /【打回返修 · C02】/);
+    assert.match(rejSend[3], /\[画布抓帧 #1\]/);
+
+    // 10. POST /api/projects/:slug/session/message 校验
+    const emptyMsg = await httpRequest(`${baseUrl}/api/projects/bell-demo/session/message`, {
+      method: "POST",
+      headers,
+      json: { text: "  ", attachments: [] },
+    });
+    assert.equal(emptyMsg.status, 400);
+    assert.equal(emptyMsg.json.error, "message_empty");
+
+    const noSessMsg = await httpRequest(`${baseUrl}/api/projects/unbound-demo/session/message`, {
+      method: "POST",
+      headers,
+      json: { text: "你好" },
+    });
+    assert.equal(noSessMsg.status, 400);
+    assert.equal(noSessMsg.json.error, "no_active_session");
+
+    const pureAttMsg = await httpRequest(`${baseUrl}/api/projects/bell-demo/session/message`, {
+      method: "POST",
+      headers,
+      json: { text: "", attachments: [docAtt] },
+    });
+    assert.equal(pureAttMsg.status, 200);
+    assert.equal(pureAttMsg.json.sentAttachmentsCount, 1);
+    assert.ok(pureAttMsg.json.requestId);
+    const pureSend = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args)
+      .filter((a) => a[0] === "agent" && a[1] === "send").at(-1);
+    assert.match(pureSend[3], /^请查看附带的画面\/文件并按此跟进处理。/);
+    assert.match(pureSend[3], /校对意见\.md/);
+
+    const textAttMsg = await httpRequest(`${baseUrl}/api/projects/bell-demo/session/message`, {
+      method: "POST",
+      headers,
+      json: { text: "这里字号稍微放大一点", attachments: [frameAtt, refImgAtt] },
+    });
+    assert.equal(textAttMsg.status, 200);
+    assert.equal(textAttMsg.json.sentAttachmentsCount, 2);
+
+    const eventsLines = fs.readFileSync(path.join(projDir, ".workbench", "events.jsonl"), "utf8")
+      .trim().split("\n").map((l) => JSON.parse(l));
+    const ownerEvents = eventsLines.filter((ev) => ev.kind === "owner_message");
+    assert.equal(ownerEvents.length, 2);
+    assert.equal(ownerEvents[1].payload.text, "这里字号稍微放大一点");
+    assert.equal(ownerEvents[1].payload.attachments.length, 2);
+  } finally {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    if (prevOrca === undefined) delete process.env.WORKBENCH_ORCA_BIN;
+    else process.env.WORKBENCH_ORCA_BIN = prevOrca;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

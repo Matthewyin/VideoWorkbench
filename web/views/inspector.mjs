@@ -53,7 +53,7 @@ function clampRect(rect, w, h) {
 }
 
 // 归一化五分区安全区坐标（完整支持后端 [y0,y1] / [x0,x1] / [x0,y0,x1,y1] 数组及对象格式，并防范横竖屏错配越界）
-function resolveSafeZones(project, isLandscape, aspectOverride) {
+export function resolveSafeZones(project, isLandscape, aspectOverride) {
   const profileTokens = findProfile(project, aspectOverride);
   const tokens = profileTokens?.designTokens || project?.designTokens || {};
   const w = isLandscape

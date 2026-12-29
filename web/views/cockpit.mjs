@@ -7,6 +7,7 @@ import {
   apiDecideGate,
   apiProbeRemote,
   apiSendMessage,
+  apiSendSessionMessage,
   apiRetrySession,
   apiSwitchSessionModel,
   apiUpdateRecoverySettings,
@@ -21,10 +22,19 @@ import {
   showToast,
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
+import {
+  bindAttachmentComposer,
+  clearDraftAttachments,
+  getDraftAttachments,
+  renderAttachmentToolbarHtml,
+  toAttachmentPayload,
+} from './attachments.mjs';
 
 // 暂存各门禁、会话直发、异常唤醒与换模型表单草稿，防止 SSE 重绘冲刷用户输入
 const gateDrafts = new Map();
 const directMsgDrafts = new Map();
+const directComposerDrafts = new Map();
+const directDrawerOpen = new Map();
 const retryPromptDrafts = new Map();
 const idleStallDrafts = new Map();
 const switchDrafts = new Map();
@@ -660,7 +670,40 @@ function renderArtifactListHtml(artifacts, isLoopback) {
   `;
 }
 
+function renderDirectComposerInner(project, { compact = false } = {}) {
+  const slug = project.slug;
+  const text = directComposerDrafts.get(slug) || '';
+  const items = getDraftAttachments(slug, 'direct');
+  return `
+    <div class="wb-composer-zone" id="directComposerZone">
+      <textarea class="wb-textarea${compact ? ' is-compact' : ''}" id="directComposerText" placeholder="随时补充修改要求、发手机图/文件或附带当前画布帧（支持粘贴截图 / 拖入文件）">${escapeHtml(text)}</textarea>
+      ${renderAttachmentToolbarHtml({ slug, composerId: 'direct', items, showCapture: true })}
+    </div>
+    <button type="button" class="wb-btn-primary wb-direct-send-btn" id="directComposerSendBtn">发送给主控</button>
+    <div class="wb-feedback wb-hidden" id="directComposerFeedback"></div>
+  `;
+}
+
+function renderDirectDrawerHtml(project) {
+  if (project?.readOnlyLegacy || !project?.orca?.sessionId) return '';
+  const isOpen = Boolean(directDrawerOpen.get(project.slug));
+  const attachedCount = getDraftAttachments(project.slug, 'direct').length;
+  const suffix = attachedCount > 0 ? ` · 已挂 ${attachedCount} 项` : '';
+  return `
+    <div class="wb-direct-drawer-wrap">
+      <details class="wb-direct-msg" id="wbDirectMsgDetails" ${isOpen ? 'open' : ''}>
+        <summary>单独发消息或传图给主控（不触发拍板）${suffix}</summary>
+        <div class="wb-direct-msg-body">
+          ${renderDirectComposerInner(project, { compact: true })}
+        </div>
+      </details>
+    </div>
+  `;
+}
+
 function renderGatePanel(project, gate, draft = null, isLoopback = false) {
+  const hasActiveSession = !project?.readOnlyLegacy && Boolean(project?.orca?.sessionId);
+
   if (project?.readOnlyLegacy && !gate) {
     return `
       <div class="wb-right-section">
@@ -688,6 +731,7 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
           <button type="button" class="wb-btn-primary" id="idleStallSubmitBtn">发送指令并让主控挂出下一步门禁</button>
           <div class="wb-feedback wb-hidden" id="idleStallFeedback"></div>
         </div>
+        ${renderDirectDrawerHtml(project)}
       `;
     }
     const rej = project?.lastRejectedGate;
@@ -698,6 +742,16 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
           <p class="wb-subtext">打回节点：${escapeHtml(rej.scope)} · 当前阶段：${escapeHtml(project?.currentStageLabel || statusLabel(project?.status))}</p>
           <div class="wb-feedback is-warn" style="margin-top:10px;">已投递返修意见：${escapeHtml(rej.note)}</div>
           <p class="wb-subtext" style="margin-top:8px;">主控会话正在按上述要求调整，完成后将在此自动亮起新的待拍板卡片，无需重复提交。</p>
+        </div>
+        ${hasActiveSession ? renderDirectDrawerHtml(project) : ''}
+      `;
+    }
+    if (hasActiveSession) {
+      return `
+        <div class="wb-right-section" id="wbDirectMsgCard">
+          <h2 class="wb-h2">发消息 / 传图给主控</h2>
+          <p class="wb-subtext">当前无阻塞拍板门禁 · 阶段：${escapeHtml(project?.currentStageLabel || statusLabel(project?.status))}</p>
+          ${renderDirectComposerInner(project, { compact: false })}
         </div>
       `;
     }
@@ -792,6 +846,9 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
         <button type="button" class="wb-btn-danger" id="gateRejectBtn" style="flex:1;">打回返修</button>
       </div>`;
 
+  const gateComposerId = `gate-${gate.gateId}`;
+  const gateAttItems = getDraftAttachments(project.slug, gateComposerId);
+
   return `
     <div class="wb-right-section${isBlockedGate ? ' wb-idle-stall-card' : ''}">
       ${badgeHtml}
@@ -799,11 +856,15 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
       <p class="wb-subtext">${descHtml}</p>
       ${artifactsHtml}
       ${customControls}
-      <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}">${escapeHtml(draft?.note || '')}</textarea>
+      <div class="wb-composer-zone" id="gateComposerZone">
+        <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}">${escapeHtml(draft?.note || '')}</textarea>
+        ${renderAttachmentToolbarHtml({ slug: project.slug, composerId: gateComposerId, items: gateAttItems, showCapture: true })}
+      </div>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
       ${rejectBtnRow}
       <div class="wb-feedback wb-hidden" id="gateFeedback"></div>
     </div>
+    ${hasActiveSession ? renderDirectDrawerHtml(project) : ''}
   `;
 }
 
@@ -1479,7 +1540,12 @@ export function renderCockpit(container, project, uiState, callbacks) {
   const restoreDirectMsgFocus = prevActive?.id === 'directMsgInput' && prevDirectInput?.dataset?.slug === project.slug
     ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
-  const restoreInputFocusId = ['sessionRetryPrompt', 'idleStallPrompt', 'alertSwitchNote', 'msgSwitchNote'].includes(prevActive?.id)
+  const prevDirectComposer = container.querySelector('#directComposerText');
+  if (prevDirectComposer && container?.dataset?.activeSlug) {
+    if (prevDirectComposer.value) directComposerDrafts.set(container.dataset.activeSlug, prevDirectComposer.value);
+    else directComposerDrafts.delete(container.dataset.activeSlug);
+  }
+  const restoreInputFocusId = ['directComposerText', 'sessionRetryPrompt', 'idleStallPrompt', 'alertSwitchNote', 'msgSwitchNote'].includes(prevActive?.id)
     ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
 
@@ -1730,6 +1796,8 @@ export function renderCockpit(container, project, uiState, callbacks) {
   const rejectBtn = container.querySelector('#gateRejectBtn');
   const noteInput = container.querySelector('#gateNote');
   const fbEl = container.querySelector('#gateFeedback');
+  const gateComposerId = activeGate ? `gate-${activeGate.gateId}` : '';
+  const rerenderSelf = () => renderCockpit(container, project, uiState, callbacks);
 
   const showGateFb = (msg, type = 'ok') => {
     if (!fbEl) return;
@@ -1797,20 +1865,96 @@ export function renderCockpit(container, project, uiState, callbacks) {
     }
   }
 
+  if (activeGate && gateComposerId) {
+    bindAttachmentComposer({
+      rootEl: container,
+      composerId: gateComposerId,
+      project,
+      uiState,
+      textareaEl: noteInput,
+      dropZoneEl: container.querySelector('#gateComposerZone'),
+      onChange: rerenderSelf,
+    });
+  }
+
+  // 绑定轻量「发消息 / 传图给主控」入口与折叠抽屉记忆
+  const directDrawerEl = container.querySelector('#wbDirectMsgDetails');
+  if (directDrawerEl) {
+    directDrawerEl.addEventListener('toggle', () => {
+      directDrawerOpen.set(project.slug, directDrawerEl.open);
+    });
+  }
+  const directComposerTextEl = container.querySelector('#directComposerText');
+  if (directComposerTextEl) {
+    directComposerTextEl.addEventListener('input', () => {
+      if (directComposerTextEl.value) directComposerDrafts.set(project.slug, directComposerTextEl.value);
+      else directComposerDrafts.delete(project.slug);
+    });
+    bindAttachmentComposer({
+      rootEl: container,
+      composerId: 'direct',
+      project,
+      uiState,
+      textareaEl: directComposerTextEl,
+      dropZoneEl: container.querySelector('#directComposerZone'),
+      onChange: rerenderSelf,
+    });
+  }
+  const directComposerSendBtn = container.querySelector('#directComposerSendBtn');
+  if (directComposerSendBtn) {
+    const directFb = container.querySelector('#directComposerFeedback');
+    const showDirectFb = (msg, kind = 'ok') => {
+      if (!directFb) return;
+      directFb.textContent = msg;
+      directFb.classList.remove('wb-hidden', 'is-error', 'is-warn');
+      if (kind === 'error') directFb.classList.add('is-error');
+      if (kind === 'warn') directFb.classList.add('is-warn');
+    };
+    directComposerSendBtn.addEventListener('click', async () => {
+      const txt = directComposerTextEl?.value?.trim() || '';
+      const attItems = getDraftAttachments(project.slug, 'direct');
+      if (!txt && attItems.length === 0) {
+        showDirectFb('请输入消息或先附带当前帧/文件', 'warn');
+        directComposerTextEl?.focus();
+        return;
+      }
+      directComposerSendBtn.disabled = true;
+      try {
+        const res = await apiSendSessionMessage(project.slug, {
+          text: txt,
+          attachments: toAttachmentPayload(attItems),
+        });
+        directComposerDrafts.delete(project.slug);
+        clearDraftAttachments(project.slug, 'direct');
+        if (directComposerTextEl) directComposerTextEl.value = '';
+        const countNote = res.sentAttachmentsCount > 0 ? `（含 ${res.sentAttachmentsCount} 个附件）` : '';
+        showDirectFb(`已发送至主控会话${countNote}`, 'ok');
+        showToast(`已发送至主控${countNote}`, 'ok');
+        rerenderSelf();
+      } catch (err) {
+        showDirectFb(`发送失败：${err.message}`, 'error');
+      } finally {
+        directComposerSendBtn.disabled = false;
+      }
+    });
+  }
+
   if (approveBtn && activeGate) {
     approveBtn.addEventListener('click', async () => {
       const note = noteInput?.value?.trim() || '';
+      const gateAttItems = getDraftAttachments(project.slug, gateComposerId);
       const payload = {
         gateId: activeGate.gateId,
         scope: activeGate.scope,
         note,
         signature: activeGate.signature,
+        ...(gateAttItems.length > 0 ? { attachments: toAttachmentPayload(gateAttItems) } : {}),
       };
       if (activeGate.kind === 'provider_selection') {
         const pickedVal = container.querySelector('input[name="wbGateModel"]:checked')?.value || '__custom__';
         payload.action = 'select_option';
         if (pickedVal === '__custom__') {
-          if (!note) {
+          if (!note && gateAttItems.length === 0) {
             showGateFb('选择「自定义指定」时请先在输入框填写具体方案', 'warn');
             noteInput?.focus();
             return;
@@ -1824,7 +1968,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
         const pickedVal = container.querySelector('input[name="wbGateRoute"]:checked')?.value || '__custom__';
         payload.action = 'select_option';
         if (pickedVal === '__custom__') {
-          if (!note) {
+          if (!note && gateAttItems.length === 0) {
             showGateFb('选择「自定义指定」时请先在输入框填写具体方案', 'warn');
             noteInput?.focus();
             return;
@@ -1845,6 +1989,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
       try {
         await apiDecideGate(project.slug, payload);
         if (draftKey) gateDrafts.delete(draftKey);
+        if (gateComposerId) clearDraftAttachments(project.slug, gateComposerId);
         const okMsg = activeGate.kind === 'blocked_resolution'
           ? '已发送解封指令并通知专属会话继续推进'
           : '已完成落签并通知专属会话推进下一步';
@@ -1862,8 +2007,9 @@ export function renderCockpit(container, project, uiState, callbacks) {
   if (rejectBtn && activeGate) {
     rejectBtn.addEventListener('click', async () => {
       const note = noteInput?.value?.trim() || '';
-      if (!note) {
-        showGateFb('打回返修必须填写镜号或具体修改意见', 'warn');
+      const gateAttItems = getDraftAttachments(project.slug, gateComposerId);
+      if (!note && gateAttItems.length === 0) {
+        showGateFb('打回返修必须填写镜号或具体修改意见，或附带当前画布帧/截图', 'warn');
         noteInput?.focus();
         return;
       }
@@ -1874,8 +2020,10 @@ export function renderCockpit(container, project, uiState, callbacks) {
           scope: activeGate.scope,
           action: 'reject',
           note,
+          ...(gateAttItems.length > 0 ? { attachments: toAttachmentPayload(gateAttItems) } : {}),
         });
         if (draftKey) gateDrafts.delete(draftKey);
+        if (gateComposerId) clearDraftAttachments(project.slug, gateComposerId);
         showGateFb('已记录返修意见并投递至专属会话', 'warn');
         showToast('已打回返修', 'ok');
         callbacks.onRefresh();

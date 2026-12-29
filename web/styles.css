@@ -2777,3 +2777,159 @@ pre, code, kbd, samp {
     font-size: 20px;
   }
 }
+
+/* 轻量附件条、画布抓帧标签与直发消息抽屉（Warm Paper Studio） */
+.wb-composer-zone {
+  border-radius: 6px;
+  border: 1px dashed transparent;
+  padding: 2px;
+  margin: 6px -2px 8px -2px;
+  transition: border-color 160ms var(--wb-ease), background-color 160ms var(--wb-ease);
+}
+
+.wb-composer-zone.is-drop-active {
+  border-color: var(--wb-amber);
+  background: var(--wb-right-hover);
+}
+
+.wb-composer-zone .wb-textarea {
+  margin: 4px 0 6px 0;
+}
+
+.wb-composer-zone .wb-textarea.is-compact {
+  min-height: 56px;
+}
+
+.wb-att-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-att-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.wb-att-btn {
+  padding: 5px 10px;
+  font-size: var(--wb-t-sm);
+  background: var(--wb-right-card);
+  border-color: var(--wb-right-line);
+}
+
+.wb-att-btn:hover:not(:disabled) {
+  background: var(--wb-right-hover);
+  border-color: var(--wb-amber);
+}
+
+.wb-att-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wb-att-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px 4px 4px;
+  background: var(--wb-right-card);
+  border: 1px solid var(--wb-right-line);
+  border-radius: 6px;
+}
+
+.wb-att-thumb {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--wb-right-line);
+  background: #181818;
+  flex-shrink: 0;
+}
+
+.wb-att-ext {
+  width: 36px;
+  height: 36px;
+  border-radius: 4px;
+  border: 1px solid var(--wb-right-line);
+  background: var(--wb-right-hover);
+  color: var(--wb-muted);
+  font-size: 15px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.wb-att-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--wb-t-sm);
+  color: var(--wb-ink);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-att-remove {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--wb-muted);
+  font-size: 18px;
+  line-height: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 160ms var(--wb-ease), color 160ms var(--wb-ease);
+}
+
+.wb-att-remove:hover,
+.wb-att-remove:focus-visible {
+  background: var(--wb-right-hover);
+  color: var(--wb-red);
+  outline: none;
+}
+
+.wb-direct-drawer-wrap {
+  padding: 0 16px 12px 16px;
+  border-bottom: 1px solid var(--wb-right-line);
+}
+
+.wb-direct-msg summary {
+  cursor: pointer;
+  font-size: var(--wb-t-sm);
+  font-weight: 500;
+  color: var(--wb-muted);
+  padding: 6px 0 4px 0;
+  list-style-position: inside;
+  transition: color 160ms var(--wb-ease);
+}
+
+.wb-direct-msg summary:hover,
+.wb-direct-msg[open] summary {
+  color: var(--wb-ink);
+}
+
+.wb-direct-msg-body {
+  padding-top: 4px;
+}
+
+.wb-direct-send-btn {
+  padding: 9px 14px;
+  font-size: var(--wb-t-sm);
+}

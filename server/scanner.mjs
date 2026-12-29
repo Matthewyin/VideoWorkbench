@@ -523,6 +523,124 @@ function secondsFrom(data, defaultFps) {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 }
 
+function normalizeManifestRel(raw, prefix = "") {
+  const val = typeof raw === "string" ? raw : (raw && typeof raw.path === "string" ? raw.path : "");
+  if (!val) return null;
+  let clean = path.posix.normalize(val.replace(/\\/g, "/").trim());
+  if (!clean || clean === "." || clean.startsWith("..") || path.isAbsolute(clean)) return null;
+  if (prefix && !clean.startsWith(`${prefix}/`)) {
+    clean = path.posix.join(prefix, clean);
+  }
+  return clean;
+}
+
+function toFiniteFrame(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+function normalizeShotEntry(s, fallbackChunkId = null, fallbackAspect = null) {
+  if (!s || typeof s !== "object") return null;
+  const shotId = s.shotId || s.shot_id || s.id || null;
+  const frameStart = toFiniteFrame(s.frameStart ?? s.frame_start ?? s.startFrame ?? s.start_frame ?? s.start);
+  const frameEnd = toFiniteFrame(s.frameEnd ?? s.frame_end ?? s.endFrame ?? s.end_frame ?? s.end);
+  if (!shotId || frameStart === null || frameEnd === null || frameEnd <= frameStart) return null;
+  return {
+    shotId: String(shotId),
+    chunkId: s.chunkId || s.chunk_id || fallbackChunkId || null,
+    aspect: aspectFrom(s.aspect) || fallbackAspect || null,
+    frameStart,
+    frameEnd,
+  };
+}
+
+function extractTimelineMetadata(projectDir, slug, renderManifest, viewManifests, fallbackAspect) {
+  const chunkRanges = [];
+  const shots = [];
+  const seenChunkKeys = new Set();
+  const seenShotKeys = new Set();
+
+  function ingestManifest(manifest, prefix = "", aspectHint = null) {
+    if (!manifest || typeof manifest !== "object") return;
+    const mAspect = aspectHint || aspectFrom(manifest.profile) || canvasAspect(manifest.canvas) || fallbackAspect || "9x16";
+    const mFps = Number(manifest.canvas?.fps || manifest.fps) || null;
+    if (Array.isArray(manifest.chunks)) {
+      for (const c of manifest.chunks) {
+        if (!c || typeof c !== "object") continue;
+        const id = c.id ? String(c.id) : null;
+        const frameStart = toFiniteFrame(c.frameStart ?? c.frame_start ?? c.startFrame ?? c.start_frame ?? c.start);
+        const frameEnd = toFiniteFrame(c.frameEnd ?? c.frame_end ?? c.endFrame ?? c.end_frame ?? c.end);
+        const previewRelPath = normalizeManifestRel(c.preview, prefix);
+        const outputRelPath = normalizeManifestRel(c.output, prefix);
+        const preview9x16RelPath = normalizeManifestRel(c.preview9x16 || c.preview_9x16, prefix);
+        const preview16x9RelPath = normalizeManifestRel(c.preview16x9 || c.preview_16x9, prefix);
+        const cAspect = aspectFrom(c.aspect) || mAspect;
+        const dedupeKey = `${cAspect}:${id || ""}:${previewRelPath || ""}:${frameStart ?? ""}`;
+        if (!seenChunkKeys.has(dedupeKey)) {
+          seenChunkKeys.add(dedupeKey);
+          const chunkShots = [];
+          if (Array.isArray(c.shots)) {
+            for (const rs of c.shots) {
+              const norm = normalizeShotEntry(rs, id, cAspect);
+              if (!norm) continue;
+              chunkShots.push(norm);
+              const sk = `${cAspect}:${norm.shotId}:${norm.frameStart}`;
+              if (!seenShotKeys.has(sk)) {
+                seenShotKeys.add(sk);
+                shots.push(norm);
+              }
+            }
+          }
+          chunkRanges.push({
+            id,
+            aspect: cAspect,
+            fps: mFps,
+            frameStart,
+            frameEnd,
+            previewRelPath,
+            outputRelPath,
+            preview9x16RelPath,
+            preview16x9RelPath,
+            previewUrl: previewRelPath ? mediaUrl(slug, previewRelPath) : null,
+            shots: chunkShots,
+          });
+        }
+      }
+    }
+    if (Array.isArray(manifest.shots)) {
+      for (const rs of manifest.shots) {
+        const norm = normalizeShotEntry(rs, null, mAspect);
+        if (!norm) continue;
+        const sk = `${mAspect}:${norm.shotId}:${norm.frameStart}`;
+        if (!seenShotKeys.has(sk)) {
+          seenShotKeys.add(sk);
+          shots.push(norm);
+        }
+      }
+    }
+  }
+
+  ingestManifest(renderManifest, "", fallbackAspect);
+  for (const aspect of ["9x16", "16x9"]) {
+    if (viewManifests?.[aspect]) ingestManifest(viewManifests[aspect], aspect, aspect);
+  }
+  const timelineJson = safeReadJson(path.join(projectDir, "timeline.json"));
+  if (Array.isArray(timelineJson?.shots)) {
+    for (const rs of timelineJson.shots) {
+      const norm = normalizeShotEntry(rs, null, fallbackAspect);
+      if (!norm) continue;
+      const sk = `${norm.aspect || fallbackAspect}:${norm.shotId}:${norm.frameStart}`;
+      if (!seenShotKeys.has(sk)) {
+        seenShotKeys.add(sk);
+        shots.push(norm);
+      }
+    }
+  }
+
+  return { chunkRanges, shots };
+}
+
 function collectVideos(projectDir, slug, renderManifest, track, fallback, viewManifests = {}) {
   const videos = [];
   const seen = new Set();
@@ -1376,6 +1494,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
   }
   const mainVideos = videos.filter((v) => v.track === "main");
   const archiveVideos = videos.filter((v) => v.track === "archival");
+  const { chunkRanges, shots } = extractTimelineMetadata(mainDir, slug, renderManifest, viewManifests, initial);
   const views = renderManifest?.views;
   const declaredAspects = options.aspects || renderManifest?.aspects || (Array.isArray(views) ? views : Object.keys(views || {}));
   const dual = requested === "dual" || options.dualAspect === true || Object.keys(viewManifests).length === 2 ||
@@ -1574,6 +1693,8 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
     updatedAt,
     designTokens,
     profiles,
+    chunkRanges,
+    shots,
     steps,
     pendingGates,
     lastRejectedGate: pendingGates.length === 0 ? (wbState?.lastRejectedGate || null) : null,
@@ -1678,7 +1799,7 @@ export function sortSummaries(summaries) {
 
 export function stripToSummary(detail) {
   const {
-    designTokens, profiles, steps, pendingGates, agents, remote, budgets,
+    designTokens, profiles, chunkRanges, shots, steps, pendingGates, agents, remote, budgets,
     ttsCompliance, cabinets, decisions, handoff, messages,
     ...summary
   } = detail;

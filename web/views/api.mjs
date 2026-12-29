@@ -88,6 +88,14 @@ const ERROR_MESSAGES = {
   open_local_failed: '调起本机应用失败',
   missing_host_id: '请先选择要接力的宿主',
   invalid_recovery_settings: '自动重试设置参数无效',
+  unsupported_attachment_type: '不支持该文件类型（支持常见图片及 PDF/MD/TXT/JSON/CSV/SRT/VTT）',
+  too_many_attachments: '单次最多上传 6 个附件',
+  empty_attachment: '附件内容为空，请重新选择',
+  attachment_not_found: '未找到已上传的附件，请重新附带',
+  attachment_path_forbidden: '附件路径不合法，已拒绝访问',
+  no_active_session: '该项目尚未绑定活跃的主控会话',
+  message_empty: '请输入消息或先附带画面/文件',
+  payload_too_large: '附件体积超过 20 MB 上限',
 };
 
 function formatApiError(data, status) {
@@ -233,6 +241,22 @@ export async function apiSendMessage(slug, text) {
   return requestJson(`/api/projects/${encodeURIComponent(slug)}/message`, {
     method: 'POST',
     body: JSON.stringify({ text }),
+  });
+}
+
+// 7a. 上传附件或画布抓帧
+export async function apiUploadAttachments(slug, files) {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}/attachments`, {
+    method: 'POST',
+    body: JSON.stringify({ files }),
+  });
+}
+
+// 7a-2. 轻量发消息/传图/附带画布帧给主控会话
+export async function apiSendSessionMessage(slug, payload) {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/message`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

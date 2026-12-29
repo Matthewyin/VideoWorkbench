@@ -29,6 +29,71 @@ PATCHABLE_KEYS = frozenset(
 )
 SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 KIND_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+BLOCKED_ARTIFACT_EXTS = frozenset(
+    {".md", ".txt", ".json", ".csv", ".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".zip"}
+)
+BLOCKED_PRIORITY_KEY_RE = re.compile(r"(offline|index|preview|report|recheck|draft)", re.IGNORECASE)
+FORBIDDEN_ARTIFACT_RE = re.compile(
+    r"(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|(?:回执|receipt|drafts?)(?:[-_][^/]*)?\.json$|\.key$|\.pem$)",
+    re.IGNORECASE,
+)
+
+
+def is_safe_blocked_artifact(project, raw_value):
+    if not isinstance(raw_value, str):
+        return None
+    rel = raw_value.strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or rel.startswith("."):
+        return None
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") or p.lower() == ".workbench" for p in parts):
+        return None
+    if Path(rel).suffix.lower() not in BLOCKED_ARTIFACT_EXTS:
+        return None
+    if FORBIDDEN_ARTIFACT_RE.search(rel) or any(FORBIDDEN_ARTIFACT_RE.search(p) for p in parts):
+        return None
+    candidate = project / rel
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        resolved.relative_to(project)
+        if not resolved.is_file():
+            return None
+    except (OSError, ValueError):
+        return None
+    return rel
+
+
+def extract_blocked_artifacts(project, main_track, limit=8):
+    if not isinstance(main_track, dict):
+        return []
+    priority_items = []
+    other_items = []
+    for key, val in main_track.items():
+        raw_values = []
+        if isinstance(val, str):
+            raw_values.append(val)
+        elif isinstance(val, list):
+            raw_values.extend(x for x in val if isinstance(x, str))
+        if not raw_values:
+            continue
+        target = priority_items if BLOCKED_PRIORITY_KEY_RE.search(str(key)) else other_items
+        for raw in raw_values:
+            safe_rel = is_safe_blocked_artifact(project, raw)
+            if safe_rel:
+                target.append(safe_rel)
+
+    # 优先保留关键产出字段，按去重后取最后 limit 项
+    deduped = []
+    seen = set()
+    for item in other_items + priority_items:
+        if item in seen:
+            deduped.remove(item)
+        else:
+            seen.add(item)
+        deduped.append(item)
+    return deduped[-limit:]
 
 
 def now_iso():
@@ -245,6 +310,33 @@ def cmd_patch(args):
         if state is None:
             raise ValueError("尚未初始化 .workbench/state.json，请先运行 init")
         updated = deep_merge(state, patch)
+        tracks = updated.get("tracks")
+        main_track = tracks.get("main") if isinstance(tracks, dict) else None
+        is_blocked = updated.get("status") == "blocked" or (
+            isinstance(main_track, dict) and main_track.get("status") == "blocked"
+        )
+        # 阻断裸写 blocked 且无门禁状态，自动合成解封卡；恢复非 blocked 时仅清理自动合成卡
+        if is_blocked and updated.get("pendingGate") is None:
+            mt = main_track if isinstance(main_track, dict) else {}
+            stage_title = mt.get("stage") or updated.get("currentStageLabel") or "流程已暂停，等待下一步指示"
+            detail_desc = mt.get("detail") or "主控已暂停当前生成环节，请确认下一步处理方式或输入具体指令继续推进。"
+            updated["pendingGate"] = {
+                "gateId": f"{updated.get('slug') or 'project'}-blocked-unblock",
+                "kind": "blocked_resolution",
+                "scope": "unblock",
+                "title": str(stage_title),
+                "description": str(detail_desc),
+                "canonicalApproveText": "继续推进下一步并挂出可执行方案",
+                "autoSynthesized": True,
+                "artifacts": extract_blocked_artifacts(project, mt),
+            }
+        elif (
+            not is_blocked
+            and "pendingGate" not in patch
+            and isinstance(updated.get("pendingGate"), dict)
+            and updated["pendingGate"].get("autoSynthesized") is True
+        ):
+            updated["pendingGate"] = None
         updated["updatedAt"] = now_iso()
         atomic_write_json(state_path, updated)
         append_event(events_path, "patch", patch)

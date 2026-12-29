@@ -1151,7 +1151,63 @@ function buildStepsForSkill({ skill, readOnlyLegacy, renderManifest, reviewScope
   ]);
 }
 
-function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug }) {
+const BLOCKED_ARTIFACT_EXT_RE = /\.(md|txt|json|csv|jpg|jpeg|png|webp|mp4|mov|zip)$/i;
+const BLOCKED_PRIORITY_KEY_RE = /(offline|index|preview|report|recheck|draft)/i;
+const BLOCKED_FORBIDDEN_RE = /(\.env($|\.)|secret|token|credential|id_rsa|private[-_]?key|(?:回执|receipt|drafts?)(?:[-_][^/]*)?\.json$|\.key$|\.pem$)/i;
+
+function collectBlockedArtifacts(mainTrack, projectDir, slug, limit = 8) {
+  if (!mainTrack || typeof mainTrack !== "object" || !projectDir) return [];
+  const baseReal = realpathSafe(projectDir);
+  const priorityCandidates = [];
+  const otherCandidates = [];
+  const entries = Object.entries(mainTrack).reverse();
+
+  const validateRel = (raw) => {
+    if (typeof raw !== "string") return null;
+    const rel = raw.trim().replace(/\\/g, "/");
+    if (!rel || rel.startsWith("/") || rel.startsWith(".")) return null;
+    const parts = rel.split("/");
+    if (parts.some((seg) => !seg || seg === "." || seg === ".." || seg.toLowerCase() === ".workbench")) return null;
+    if (!BLOCKED_ARTIFACT_EXT_RE.test(rel)) return null;
+    if (BLOCKED_FORBIDDEN_RE.test(rel) || parts.some((seg) => BLOCKED_FORBIDDEN_RE.test(seg))) return null;
+    const full = path.join(projectDir, rel);
+    try {
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink() || !lst.isFile()) return null;
+      const real = realpathSafe(full);
+      if (!real.startsWith(baseReal + path.sep)) return null;
+    } catch {
+      return null;
+    }
+    return rel;
+  };
+
+  for (const [key, val] of entries) {
+    const rawList = typeof val === "string"
+      ? [val]
+      : Array.isArray(val)
+        ? val.filter((x) => typeof x === "string").reverse()
+        : [];
+    if (rawList.length === 0) continue;
+    const bucket = BLOCKED_PRIORITY_KEY_RE.test(key) ? priorityCandidates : otherCandidates;
+    for (const raw of rawList) {
+      const safeRel = validateRel(raw);
+      if (safeRel) bucket.push(safeRel);
+    }
+  }
+
+  const picked = [];
+  const seen = new Set();
+  for (const rel of [...priorityCandidates, ...otherCandidates]) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    picked.push(rel);
+    if (picked.length >= limit) break;
+  }
+  return picked.reverse().map((relPath) => ({ relPath, url: mediaUrl(slug, relPath) }));
+}
+
+function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug, projectDir }) {
   const gates = [];
   if (wbState?.pendingGate && wbState.pendingGate.scope) {
     const pg = wbState.pendingGate;
@@ -1166,6 +1222,7 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
         description: pg.description || "请核验当前阶段产物并确认放行或打回返修。",
         canonicalApproveText: pg.canonicalApproveText || canonicalApproveText(pg.scope),
         signature: pg.signature || null,
+        autoSynthesized: Boolean(pg.autoSynthesized),
         candidateModels: pg.candidateModels || [],
         routeOptions: pg.routeOptions || pg.options || [],
         qrImageUrl: pg.qrImageUrl || null,
@@ -1201,6 +1258,31 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
         break;
       }
     }
+  }
+  // 兼容磁盘已落盘的裸 blocked 状态，避免出现停机但工作台无解封按钮的盲区
+  if (
+    !readOnlyLegacy &&
+    !hasMasterVideo &&
+    gates.length === 0 &&
+    (wbState?.status === "blocked" || wbState?.tracks?.main?.status === "blocked")
+  ) {
+    const stageTitle = wbState?.tracks?.main?.stage || wbState?.currentStageLabel || "流程已暂停，等待下一步指示";
+    const detailDesc = wbState?.tracks?.main?.detail || "主控在当前节点暂停了自动推进，请填写下一步决定或点击按钮唤醒主控继续。";
+    gates.push({
+      gateId: `gate-${slug}-blocked-unblock`,
+      kind: "blocked_resolution",
+      scope: "unblock",
+      title: String(stageTitle),
+      description: String(detailDesc),
+      canonicalApproveText: "继续推进下一步并挂出可执行门禁",
+      signature: null,
+      autoSynthesized: true,
+      candidateModels: [],
+      routeOptions: [],
+      qrImageUrl: null,
+      taskSpaceName: null,
+      artifacts: collectBlockedArtifacts(wbState?.tracks?.main, projectDir, slug),
+    });
   }
   return gates;
 }
@@ -1331,7 +1413,12 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
   }
   const minitoolInfo = inspectMinitool(tool, slug);
   const ttsCompliance = buildTtsCompliance(mainDir, slug, skill);
-  const pendingGates = readOnlyLegacy ? [] : buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug });
+  const pendingGates = readOnlyLegacy ? [] : buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLegacy, hasMasterVideo, slug, projectDir: mainDir });
+  const isBlockedPause = Boolean(
+    !readOnlyLegacy &&
+    !hasMasterVideo &&
+    (wbState?.status === "blocked" || wbState?.tracks?.main?.status === "blocked" || pendingGates[0]?.kind === "blocked_resolution"),
+  );
   const steps = buildStepsForSkill({
     skill,
     readOnlyLegacy,
@@ -1459,6 +1546,7 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
     readOnlyLegacy,
     cachedOffline: false,
     status,
+    isBlockedPause,
     currentStageLabel,
     colors: {
       background: designTokens.colors?.background || "#254F60",
@@ -1569,7 +1657,7 @@ function buildStandaloneMinitoolDetail(slug, tool, templates, db) {
 
 export function sortSummaries(summaries) {
   const rank = (item) => {
-    if (item.status === "needs_user" || item.sessionAlertState === "stalled_error") return 0;
+    if (item.status === "needs_user" || item.sessionAlertState === "stalled_error" || item.hasIdleStall) return 0;
     if (item.status === "running") return 1;
     if (item.status === "archived") return 2;
     if (item.status === "legacy") return 3;

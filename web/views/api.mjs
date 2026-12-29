@@ -303,6 +303,7 @@ export async function apiOpenLocal(root, relPath) {
 // 10. 文稿与媒体地址构造
 export const DOC_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256|json)$/i;
 export const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|pdf)$/i;
+export const OPEN_LOCAL_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|sha256|json|pdf|png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|zip)$/i;
 
 export function isDocPath(relPath) {
   return DOC_EXT_RE.test(String(relPath || ''));
@@ -310,6 +311,10 @@ export function isDocPath(relPath) {
 
 export function isMediaPath(relPath) {
   return MEDIA_EXT_RE.test(String(relPath || ''));
+}
+
+export function isOpenLocalPath(relPath) {
+  return OPEN_LOCAL_EXT_RE.test(String(relPath || ''));
 }
 
 export function docUrlFor(root, relPath) {

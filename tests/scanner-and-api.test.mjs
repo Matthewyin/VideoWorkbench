@@ -2853,3 +2853,298 @@ test("re-opened same-scope v2 pendingGate with new signature is not hidden by ol
   assert.equal(archivedRes.json.project.pendingGates.length, 0, "已完结项目的组合哈希分段回执不得误标为待拍板");
   assert.equal(archivedRes.json.project.status, "archived");
 });
+
+test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks cleanly, and launch/failover prompts carry guard", async (t) => {
+  const tmp = fixtureDir("wb-blocked-unblock-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const slug = "demo-bare-blocked";
+  const projDir = path.join(travelRoot, "projects", slug);
+  const sid = "orca_session_id:aaaa2222-3333-4444-5555-666677778888";
+  fs.mkdirSync(path.join(projDir, "offline"), { recursive: true });
+  fs.writeFileSync(path.join(projDir, "offline", "summary-report.md"), "# 离线报告\n准备就绪\n", "utf8");
+  fs.writeFileSync(path.join(projDir, "offline", "bundle.zip"), "fake-zip-bytes", "utf8");
+  fs.writeFileSync(path.join(projDir, "offline", "run.command"), "#!/bin/sh\n", "utf8");
+  fs.writeFileSync(path.join(projDir, ".env"), "SECRET=1", "utf8");
+
+  writeJson(path.join(projDir, ".workbench", "state.json"), {
+    schema: 1,
+    slug,
+    title: "裸暂停待解封样例",
+    skill: "scenic-history-video",
+    updatedAt: "2026-12-29T10:00:00+08:00",
+    tracks: {
+      main: {
+        status: "blocked",
+        stage: "Step 3.1 · 父女三镜 v9 离线准备完成，生成暂停",
+        detail: "上游超时已暂停，等待主人确认下一步。",
+        latestOfflineReport: "offline/summary-report.md",
+        latestPreviewZip: "offline/bundle.zip",
+        helperScript: "offline/run.command",
+        secretFile: ".env",
+        missingFile: "offline/nope.md",
+      },
+    },
+    orca: { mode: "direct", sessionId: sid, chatId: sid.replace("orca_session_id:", ""), hostId: "codex" },
+    pendingGate: null,
+  });
+
+  // 正常运行对照项目，确认暂停待解封排在最前面
+  const otherSlug = "demo-running-peer";
+  writeJson(path.join(travelRoot, "projects", otherSlug, ".workbench", "state.json"), {
+    schema: 1,
+    slug: otherSlug,
+    title: "常规运行对照",
+    skill: "scenic-history-video",
+    status: "running",
+    updatedAt: "2026-12-29T12:00:00+08:00",
+    tracks: { main: { status: "running", stage: "Step 2 · 写稿中" } },
+    pendingGate: null,
+  });
+
+  const stateFile = path.join(binDir, "stub-state.json");
+  writeJson(stateFile, { reads: {} });
+  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile);
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    runtimePollMs: 0,
+    statePollMs: 0,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. 列表与详情自动透出 blocked_resolution 门禁并高亮 step3_samples
+  const listRes = await httpRequest(`${baseUrl}/api/projects?refresh=1`);
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.json.projects[0].slug, slug);
+  assert.equal(listRes.json.projects[0].isBlockedPause, true);
+  assert.equal(listRes.json.projects[0].status, "needs_user");
+
+  const detailRes = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
+  const proj = detailRes.json.project;
+  assert.equal(proj.isBlockedPause, true);
+  assert.equal(proj.status, "needs_user");
+  assert.equal(proj.pendingGates.length, 1);
+  assert.equal(proj.pendingGates[0].kind, "blocked_resolution");
+  assert.equal(proj.pendingGates[0].scope, "unblock");
+  assert.equal(proj.pendingGates[0].autoSynthesized, true);
+  const artRels = proj.pendingGates[0].artifacts.map((a) => a.relPath);
+  assert.ok(artRels.includes("offline/summary-report.md"));
+  assert.ok(artRels.includes("offline/bundle.zip"));
+  assert.equal(artRels.includes("offline/run.command"), false);
+  assert.equal(artRels.includes(".env"), false);
+  assert.equal(artRels.includes("offline/nope.md"), false);
+
+  const step3 = proj.steps.find((s) => s.id === "step3_samples");
+  assert.equal(step3?.status, "needs_user");
+  assert.equal(step3?.gateScope, "unblock");
+
+  // .md 可通过 /api/doc 正常打开，.zip 被 /api/doc 拦截（防止误链报 400）
+  assert.equal((await httpGet(`${baseUrl}/api/doc?root=${slug}&path=${encodeURIComponent("offline/summary-report.md")}`)).status, 200);
+  assert.equal((await httpGet(`${baseUrl}/api/doc?root=${slug}&path=${encodeURIComponent("offline/bundle.zip")}`)).status, 403);
+
+  // 2. 点击解封（留空发送默认指令）切回 running，且 reviews/ 下不产生 unblock-user.json
+  const unblockRes = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
+    method: "POST",
+    headers,
+    json: { action: "unblock", scope: "unblock", note: "" },
+  });
+  assert.equal(unblockRes.status, 200, JSON.stringify(unblockRes.json));
+  assert.equal(unblockRes.json.sentToSession, true);
+  assert.equal(fs.existsSync(path.join(projDir, "reviews", "unblock-user.json")), false);
+
+  const stateAfter = JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8"));
+  assert.equal(stateAfter.status, "running");
+  assert.equal(stateAfter.tracks.main.status, "running");
+  assert.equal(stateAfter.pendingGate, null);
+  assert.match(fs.readFileSync(path.join(projDir, "DECISIONS.md"), "utf8"), /unblock/);
+
+  const detailAfter = await httpRequest(`${baseUrl}/api/projects/${slug}?refresh=1`);
+  assert.equal(detailAfter.json.project.isBlockedPause, false);
+  assert.equal(detailAfter.json.project.pendingGates.length, 0);
+
+  const sentCalls = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
+    .map((l) => JSON.parse(l).args)
+    .filter((a) => a[0] === "agent" && a[1] === "send" && a[2] === sid);
+  assert.equal(sentCalls.length, 1);
+  assert.match(sentCalls[0][3], /解除暂停 · 继续推进/);
+
+  // 3. 接力与立项提示词必须包含严禁裸停硬约束
+  await httpRequest(`${baseUrl}/api/projects/${slug}/session/switch-model`, {
+    method: "POST",
+    headers,
+    json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
+  });
+  await httpRequest(`${baseUrl}/api/projects/launch`, {
+    method: "POST",
+    headers,
+    json: { skill: "scenic-history-video", brief: "新片约束测试", slug: "guard-test-proj", mode: "pm", hostId: "antigravity" },
+  });
+  const launches = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
+    .map((l) => JSON.parse(l).args)
+    .filter((a) => a[0] === "agent" && a[1] === "launch");
+  assert.equal(launches.length, 2);
+  for (const call of launches) {
+    assert.match(call[call.indexOf("--prompt") + 1], /严禁设置 pendingGate: null 后裸停/);
+  }
+});
+
+test("orphan idle stall detection promotes done session without pendingGate and clears on running subagent or retry", async (t) => {
+  const tmp = fixtureDir("wb-idle-stall-");
+  const travelRoot = path.join(tmp, "travel");
+  const dataDir = path.join(tmp, "data");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(path.join(travelRoot, "projects"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const oldIso = "2026-12-28T01:00:00+08:00";
+  const stalledSlug = "demo-idle-orphan";
+  const stalledSid = "orca_session_id:1111aaaa-2222-3333-4444-555566660001";
+  writeJson(path.join(travelRoot, "projects", stalledSlug, ".workbench", "state.json"), {
+    schema: 1,
+    slug: stalledSlug,
+    title: "无门禁停步片",
+    skill: "scenic-history-video",
+    status: "running",
+    updatedAt: oldIso,
+    currentStageLabel: "Step 3 · 等待决定",
+    tracks: { main: { status: "running", stage: "Step 3 · 等待决定" } },
+    orca: { mode: "direct", sessionId: stalledSid, chatId: stalledSid.replace("orca_session_id:", ""), hostId: "codex" },
+    agents: [],
+    pendingGate: null,
+  });
+
+  const subSlug = "demo-idle-with-subagent";
+  const subSid = "orca_session_id:1111aaaa-2222-3333-4444-555566660002";
+  writeJson(path.join(travelRoot, "projects", subSlug, ".workbench", "state.json"), {
+    schema: 1,
+    slug: subSlug,
+    title: "子代理仍在跑",
+    skill: "scenic-history-video",
+    status: "running",
+    updatedAt: "2026-12-29T12:00:00+08:00",
+    tracks: { main: { status: "running", stage: "Step 3 · 并行渲染中" } },
+    orca: { mode: "direct", sessionId: subSid, chatId: subSid.replace("orca_session_id:", ""), hostId: "codex" },
+    agents: [{ stage: "Step 3", role: "worker", status: "running" }],
+    pendingGate: null,
+  });
+
+  const workSlug = "demo-working-normal";
+  const workSid = "orca_session_id:1111aaaa-2222-3333-4444-555566660003";
+  writeJson(path.join(travelRoot, "projects", workSlug, ".workbench", "state.json"), {
+    schema: 1,
+    slug: workSlug,
+    title: "正常工作中",
+    skill: "scenic-history-video",
+    status: "running",
+    updatedAt: "2026-12-29T12:00:00+08:00",
+    tracks: { main: { status: "running", stage: "Step 3 · 生成中" } },
+    orca: { mode: "direct", sessionId: workSid, chatId: workSid.replace("orca_session_id:", ""), hostId: "codex" },
+    pendingGate: null,
+  });
+
+  const stateFile = path.join(binDir, "stub-state.json");
+  writeJson(stateFile, {
+    reads: {
+      [stalledSid]: {
+        ok: true,
+        result: {
+          orcaSessionId: stalledSid,
+          agent: "codex",
+          state: "done",
+          entries: [
+            { kind: "message", role: "user", text: "继续" },
+            { kind: "message", role: "assistant", text: "我已暂停在线生成，等待你决定是否废弃旧单并继续。" },
+          ],
+        },
+      },
+      [subSid]: {
+        ok: true,
+        result: {
+          orcaSessionId: subSid,
+          agent: "codex",
+          state: "done",
+          entries: [{ kind: "message", role: "assistant", text: "正在等待子 Agent 完成" }],
+        },
+      },
+      [workSid]: {
+        ok: true,
+        result: {
+          orcaSessionId: workSid,
+          agent: "codex",
+          state: "working",
+          entries: [{ kind: "message", role: "assistant", text: "正在执行" }],
+        },
+      },
+    },
+  });
+
+  const { stubPath } = createProgrammableOrcaStub(binDir, stateFile);
+  const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
+  process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
+
+  const app = createWorkbenchServer({
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    orcaBin: stubPath,
+    runtimePollMs: 120,
+    idleStallGraceMs: 80,
+    statePollMs: 0,
+  });
+  const addr = await app.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { "x-workbench-csrf": app.csrfToken };
+
+  t.after(async () => {
+    await app.close();
+    if (prevRoots === undefined) delete process.env.WORKBENCH_DEFAULT_ROOTS;
+    else process.env.WORKBENCH_DEFAULT_ROOTS = prevRoots;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const found = await waitFor(async () => {
+    const res = await httpRequest(`${baseUrl}/api/projects/${stalledSlug}`);
+    return res.json?.project?.idleStall?.state === "idle_without_gate" ? res.json.project : null;
+  }, { timeoutMs: 3000, intervalMs: 50 });
+
+  assert.ok(found, "应自动识别无门禁孤儿停机");
+  assert.match(found.idleStall.lastAssistantText, /等待你决定是否废弃旧单并继续/);
+
+  const listRes = await httpRequest(`${baseUrl}/api/projects`);
+  assert.equal(listRes.json.projects[0].slug, stalledSlug, "孤儿停机项目应置顶排在第 0 档");
+  assert.equal(listRes.json.projects[0].hasIdleStall, true);
+
+  const subRes = await httpRequest(`${baseUrl}/api/projects/${subSlug}`);
+  assert.equal(subRes.json.project.idleStall, null, "有运行中子 Agent 的项目不得误报孤儿停机");
+  const workRes = await httpRequest(`${baseUrl}/api/projects/${workSlug}`);
+  assert.equal(workRes.json.project.idleStall, null, "working 状态项目不得误报孤儿停机");
+
+  // 唤醒消息后应立即清除 idleStall 并在宽限期内不闪回
+  const retryRes = await httpRequest(`${baseUrl}/api/projects/${stalledSlug}/session/retry`, {
+    method: "POST",
+    headers,
+    json: { prompt: "请继续并挂出 pendingGate" },
+  });
+  assert.equal(retryRes.status, 200);
+  const afterRetry = await httpRequest(`${baseUrl}/api/projects/${stalledSlug}`);
+  assert.equal(afterRetry.json.project.idleStall, null);
+});

@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const PM_WORKSPACE = process.env.WORKBENCH_PM_WORKSPACE || "folder:pm-workspace";
+export const PENDING_GATE_GUARD_LINE = "每轮需要停下等待主人确认、补充凭证、决定预算或处理阻塞时，必须在 .workbench/state.json 中写入非空的 pendingGate，严禁设置 pendingGate: null 后裸停。";
 
 /**
  * 依据模型 ID、标签及路由描述推断底层 Provider 家族，供异构盲审去重展示。
@@ -276,6 +277,7 @@ export function createOrcaBridge({
           state: "unbound",
           agent: null,
           errorText: "",
+          lastAssistantText: "",
           isTransient: false,
           trailingRetryFailures: 0,
           entriesCount: 0,
@@ -289,6 +291,7 @@ export function createOrcaBridge({
           state: "unknown",
           agent: null,
           errorText: "",
+          lastAssistantText: "",
           isTransient: false,
           trailingRetryFailures: 0,
           entriesCount: 0,
@@ -311,6 +314,10 @@ export function createOrcaBridge({
         if (e.role === "user" || e.role === "owner" || e.role === "assistant") return true;
         return Boolean(e.text.trim());
       });
+      const lastAssistantEntry = [...validEntries].reverse().find(
+        (e) => e.role === "assistant" && e.kind !== "error" && e.text.trim(),
+      );
+      const lastAssistantText = lastAssistantEntry ? lastAssistantEntry.text.trim().slice(0, 280) : "";
 
       if (sessionState === "working" || sessionState === "running") {
         return {
@@ -319,6 +326,7 @@ export function createOrcaBridge({
           state: sessionState,
           agent: agentId,
           errorText: "",
+          lastAssistantText,
           isTransient: false,
           trailingRetryFailures: 0,
           entriesCount: validEntries.length,
@@ -366,6 +374,7 @@ export function createOrcaBridge({
         state: sessionState,
         agent: agentId,
         errorText,
+        lastAssistantText,
         isTransient: hasError ? isTransientBusyError(errorText) : false,
         trailingRetryFailures,
         entriesCount: validEntries.length,
@@ -384,6 +393,9 @@ export function createOrcaBridge({
         }
         targetWorktree = resolveDirectWorktreeSelector(worktrees, worktreePath, targetKind);
       }
+      const guardedPrompt = typeof prompt === "string" && prompt.trim() && !prompt.includes("严禁设置 pendingGate: null 后裸停")
+        ? `${prompt.trim()}\n${PENDING_GATE_GUARD_LINE}`
+        : prompt;
       const args = [
         "agent",
         "launch",
@@ -394,7 +406,7 @@ export function createOrcaBridge({
         "--surface",
         "chat",
         "--prompt",
-        prompt,
+        guardedPrompt,
         "--json",
       ];
       if (modelId && modelId !== "default") {

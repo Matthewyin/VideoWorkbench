@@ -3,7 +3,7 @@ import path from "node:path";
 
 export const DOC_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|log|sha256|json)$/i;
 export const MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
-export const OPEN_LOCAL_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|sha256|json|pdf|png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a)$/i;
+export const OPEN_LOCAL_ALLOWED_EXT_RE = /\.(md|markdown|txt|srt|tsv|csv|sha256|json|pdf|png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|zip)$/i;
 export const DOC_MAX_BYTES = 5 * 1024 * 1024;
 
 const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|svg|mp4|mov|webm|mp3|wav|m4a|pdf)$/i;

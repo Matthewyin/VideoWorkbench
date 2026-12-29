@@ -303,9 +303,9 @@ function openLanModal() {
 function renderTopbar() {
   const select = document.getElementById('filmSelect');
   if (select) {
-    const needsUser = state.projects.filter((p) => p.status === 'needs_user' || p.sessionAlertState === 'stalled_error');
-    const running = state.projects.filter((p) => p.status === 'running' && p.sessionAlertState !== 'stalled_error');
-    const archived = state.projects.filter((p) => p.status !== 'needs_user' && p.status !== 'running' && p.sessionAlertState !== 'stalled_error');
+    const needsUser = state.projects.filter((p) => p.status === 'needs_user' || p.sessionAlertState === 'stalled_error' || p.hasIdleStall);
+    const running = state.projects.filter((p) => p.status === 'running' && p.sessionAlertState !== 'stalled_error' && !p.hasIdleStall);
+    const archived = state.projects.filter((p) => p.status !== 'needs_user' && p.status !== 'running' && p.sessionAlertState !== 'stalled_error' && !p.hasIdleStall);
 
     const groupHtml = (label, list) => {
       if (list.length === 0) return '';
@@ -315,9 +315,14 @@ function renderTopbar() {
           : p.sessionAlertState === 'retrying'
             ? ' (重试中)'
             : '';
+        const gateTag = p.isBlockedPause
+          ? ' (暂停待解封)'
+          : (!p.pendingGatesCount && p.hasIdleStall)
+            ? ' (停步待指示)'
+            : (p.pendingGatesCount ? ` (${p.pendingGatesCount} 待拍板)` : '');
         return `
         <option value="${escapeHtml(p.slug)}" ${p.slug === state.activeSlug ? 'selected' : ''}>
-          ${escapeHtml(p.title || p.slug)} · ${escapeHtml(skillLabel(p.skill))}${alertTag}${p.pendingGatesCount ? ` (${p.pendingGatesCount} 待拍板)` : ''}
+          ${escapeHtml(p.title || p.slug)} · ${escapeHtml(skillLabel(p.skill))}${alertTag}${gateTag}
         </option>
       `;
       }).join('');

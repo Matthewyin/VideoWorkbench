@@ -17,6 +17,7 @@ import {
   mediaUrlFor,
   isDocPath,
   isMediaPath,
+  isOpenLocalPath,
   showToast,
 } from './api.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
@@ -25,7 +26,9 @@ import { renderInspector, normalizeLens } from './inspector.mjs';
 const gateDrafts = new Map();
 const directMsgDrafts = new Map();
 const retryPromptDrafts = new Map();
+const idleStallDrafts = new Map();
 const switchDrafts = new Map();
+const DEFAULT_IDLE_STALL_PROMPT = '请继续推进下一步；如需我确认方案、预算或核销旧单，请直接在 .workbench/state.json 挂出明确的 pendingGate。';
 
 const FALLBACK_HOSTS = [
   { id: 'codex', name: 'Codex', models: [{ id: 'default', label: '默认模型', providerFamily: 'openai', defaultEffort: 'high', efforts: ['low', 'medium', 'high'] }] },
@@ -513,6 +516,9 @@ function canonicalApproveFallback(scope) {
 }
 
 function gateNotePlaceholder(kind, isCustom) {
+  if (kind === 'blocked_resolution') {
+    return '填写下一步处理决定（例如：废弃旧超时单继续按 v9 生成 / 改用静图运镜等）；也可直接点击下方按钮让主控挂出方案';
+  }
   if (kind === 'provider_selection') {
     return isCustom
       ? '请在此填写自定义模型与强度方案（必填，如：执笔用 neon high，审核用 astra 6.3 low）'
@@ -530,7 +536,8 @@ function isPlainConfirmGateKind(kind) {
   return kind !== 'provider_selection'
     && kind !== 'route_selection'
     && kind !== 'browser_handoff'
-    && kind !== 'external_qr';
+    && kind !== 'external_qr'
+    && kind !== 'blocked_resolution';
 }
 
 function gateApproveLabel(kind, isCustom) {
@@ -613,14 +620,16 @@ function renderArtifactListHtml(artifacts, isLoopback) {
   if (!Array.isArray(artifacts) || artifacts.length === 0) return '';
   const rows = artifacts.map((art, idx) => {
     const rel = art.relPath;
-    const isDoc = rel && isSafeRelDocPath(rel);
-    const isMedia = !isDoc && rel && isMediaPath(rel) && !rel.startsWith('/') && !rel.split('/').includes('..');
+    const isSafeRel = Boolean(rel && !rel.startsWith('/') && !rel.split('/').includes('..'));
+    const isDoc = isSafeRel && isSafeRelDocPath(rel);
+    const isMedia = !isDoc && isSafeRel && isMediaPath(rel);
+    const canOpenLocal = isLoopback && isSafeRel && isOpenLocalPath(rel);
     if (isDoc) {
       const href = docUrlFor(art.root, rel);
       return `
         <li class="wb-artifact-item">
           <a class="wb-doc-link wb-artifact-name" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(art.label)}</a>
-          ${isLoopback ? `<span class="wb-artifact-actions"><button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button></span>` : ''}
+          ${canOpenLocal ? `<span class="wb-artifact-actions"><button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button></span>` : ''}
         </li>
       `;
     }
@@ -631,7 +640,7 @@ function renderArtifactListHtml(artifacts, isLoopback) {
           <a class="wb-doc-link wb-artifact-name" href="${escapeHtml(mUrl)}" target="_blank" rel="noopener">${escapeHtml(art.label)}</a>
           <span class="wb-artifact-actions">
             <button type="button" class="wb-inline-action" data-preview-artifact-idx="${idx}">舞台检视</button>
-            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button>` : ''}
+            ${canOpenLocal ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button>` : ''}
           </span>
         </li>
       `;
@@ -639,6 +648,7 @@ function renderArtifactListHtml(artifacts, isLoopback) {
     return `
       <li class="wb-artifact-item">
         <span class="wb-artifact-name">${escapeHtml(art.label)}</span>
+        ${canOpenLocal ? `<span class="wb-artifact-actions"><button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(art.root)}" data-open-local-path="${escapeHtml(rel)}">本地应用</button></span>` : ''}
       </li>
     `;
   }).join('');
@@ -661,6 +671,25 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   }
 
   if (!gate) {
+    const idleStall = project?.idleStall;
+    if (idleStall) {
+      const savedIdleDraft = idleStallDrafts.get(project.slug) || '';
+      const stageText = idleStall.stage || project?.currentStageLabel || statusLabel(project?.status);
+      const summaryText = String(idleStall.lastAssistantText || '').trim();
+      return `
+        <div class="wb-right-section wb-idle-stall-card" id="wbIdleStallCard">
+          <div class="wb-paused-head">
+            <span class="wb-paused-badge">停步待指示</span>
+          </div>
+          <h2 class="wb-h2">主控已停步等待（未挂出拍板卡）</h2>
+          <p class="wb-subtext">当前阶段：${escapeHtml(stageText)}</p>
+          ${summaryText ? `<div class="wb-idle-stall-summary">${escapeHtml(summaryText)}</div>` : ''}
+          <textarea class="wb-textarea" id="idleStallPrompt" placeholder="填写下一步指令（留空则要求主控继续推进并在 .workbench/state.json 挂出明确门禁）">${escapeHtml(savedIdleDraft)}</textarea>
+          <button type="button" class="wb-btn-primary" id="idleStallSubmitBtn">发送指令并让主控挂出下一步门禁</button>
+          <div class="wb-feedback wb-hidden" id="idleStallFeedback"></div>
+        </div>
+      `;
+    }
     const rej = project?.lastRejectedGate;
     if (rej) {
       return `
@@ -681,6 +710,7 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   }
 
   let customControls = '';
+  const isBlockedGate = gate.kind === 'blocked_resolution';
   const canonicalText = gate.canonicalApproveText || canonicalApproveFallback(gate.scope);
   let approveBtnLabel = canonicalText;
   let isCustom = false;
@@ -743,6 +773,8 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   } else if (gate.kind === 'browser_handoff') {
     customControls = `<p class="wb-subtext" style="margin:8px 0;">任务空间：${escapeHtml(gate.taskSpaceName || 'ego-browser')}。请在桌面浏览器完成扫码或人机验证后点击接力恢复。</p>`;
     approveBtnLabel = '已完成登录验证，继续回读';
+  } else if (isBlockedGate) {
+    approveBtnLabel = String(draft?.note || '').trim() ? '按输入指令解除暂停并推进' : canonicalText;
   } else if (String(draft?.note || '').trim()) {
     approveBtnLabel = '按输入要求确认推进';
   }
@@ -751,18 +783,25 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   const artifacts = normalizeGateArtifacts(project, gate);
   const descHtml = renderGateDescriptionHtml(gate.description, artifacts);
   const artifactsHtml = renderArtifactListHtml(artifacts, isLoopback);
+  const badgeHtml = isBlockedGate
+    ? `<div class="wb-paused-head"><span class="wb-paused-badge">已暂停 · 待下一步指示</span></div>`
+    : '';
+  const rejectBtnRow = isBlockedGate
+    ? ''
+    : `<div class="wb-btn-row">
+        <button type="button" class="wb-btn-danger" id="gateRejectBtn" style="flex:1;">打回返修</button>
+      </div>`;
 
   return `
-    <div class="wb-right-section">
+    <div class="wb-right-section${isBlockedGate ? ' wb-idle-stall-card' : ''}">
+      ${badgeHtml}
       <h2 class="wb-h2">${escapeHtml(gate.title || `待拍板：${gate.scope}`)}</h2>
       <p class="wb-subtext">${descHtml}</p>
       ${artifactsHtml}
       ${customControls}
       <textarea class="wb-textarea" id="gateNote" placeholder="${escapeHtml(notePlaceholder)}">${escapeHtml(draft?.note || '')}</textarea>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
-      <div class="wb-btn-row">
-        <button type="button" class="wb-btn-danger" id="gateRejectBtn" style="flex:1;">打回返修</button>
-      </div>
+      ${rejectBtnRow}
       <div class="wb-feedback wb-hidden" id="gateFeedback"></div>
     </div>
   `;
@@ -1037,7 +1076,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
   const restoreDirectMsgFocus = prevActive?.id === 'directMsgInput' && prevDirectInput?.dataset?.slug === project.slug
     ? { start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
-  const restoreInputFocusId = ['sessionRetryPrompt', 'alertSwitchNote', 'msgSwitchNote'].includes(prevActive?.id)
+  const restoreInputFocusId = ['sessionRetryPrompt', 'idleStallPrompt', 'alertSwitchNote', 'msgSwitchNote'].includes(prevActive?.id)
     ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
     : null;
 
@@ -1111,7 +1150,11 @@ export function renderCockpit(container, project, uiState, callbacks) {
             ? `<span class="wb-meta-tag is-nowrap is-alert">会话中断</span>`
             : project.sessionAlert?.state === 'retrying'
               ? `<span class="wb-meta-tag is-nowrap is-retrying">自动重试中</span>`
-              : ''}
+              : project.isBlockedPause
+                ? `<span class="wb-meta-tag is-nowrap is-retrying">暂停待解封</span>`
+                : (!project.pendingGatesCount && project.idleStall)
+                  ? `<span class="wb-meta-tag is-nowrap is-retrying">停步待指示</span>`
+                  : ''}
         </div>
         <div class="wb-spine-progress">
           <div class="wb-spine-progress-head">
@@ -1303,7 +1346,10 @@ export function renderCockpit(container, project, uiState, callbacks) {
   }
   if (activeGate && noteInput) {
     noteInput.addEventListener('input', () => {
-      if (approveBtn && isPlainConfirmGateKind(activeGate.kind)) {
+      if (approveBtn && activeGate.kind === 'blocked_resolution') {
+        const canonicalLabel = activeGate.canonicalApproveText || canonicalApproveFallback(activeGate.scope);
+        approveBtn.textContent = noteInput.value.trim() ? '按输入指令解除暂停并推进' : canonicalLabel;
+      } else if (approveBtn && isPlainConfirmGateKind(activeGate.kind)) {
         const canonicalLabel = activeGate.canonicalApproveText || canonicalApproveFallback(activeGate.scope);
         approveBtn.textContent = noteInput.value.trim() ? '按输入要求确认推进' : canonicalLabel;
       }
@@ -1356,6 +1402,8 @@ export function renderCockpit(container, project, uiState, callbacks) {
         } else {
           payload.selectedOption = pickedVal;
         }
+      } else if (activeGate.kind === 'blocked_resolution') {
+        payload.action = 'unblock';
       } else if (activeGate.kind === 'browser_handoff') {
         payload.action = 'resume_handoff';
       } else {
@@ -1366,8 +1414,11 @@ export function renderCockpit(container, project, uiState, callbacks) {
       try {
         await apiDecideGate(project.slug, payload);
         if (draftKey) gateDrafts.delete(draftKey);
-        showGateFb('已完成落签并通知专属会话推进下一步', 'ok');
-        showToast('门禁已拍板', 'ok');
+        const okMsg = activeGate.kind === 'blocked_resolution'
+          ? '已发送解封指令并通知专属会话继续推进'
+          : '已完成落签并通知专属会话推进下一步';
+        showGateFb(okMsg, 'ok');
+        showToast(activeGate.kind === 'blocked_resolution' ? '已解除暂停' : '门禁已拍板', 'ok');
         callbacks.onRefresh();
       } catch (err) {
         showGateFb(`操作失败：${err.message}`, 'error');
@@ -1458,6 +1509,42 @@ export function renderCockpit(container, project, uiState, callbacks) {
         showToast(`唤醒失败：${err.message}`, 'error');
       } finally {
         retryBtn.disabled = false;
+      }
+    });
+  }
+
+  // 绑定无门禁孤儿停机提醒卡
+  const idleStallInp = container.querySelector('#idleStallPrompt');
+  const idleStallBtn = container.querySelector('#idleStallSubmitBtn');
+  const idleStallFb = container.querySelector('#idleStallFeedback');
+  if (idleStallInp) {
+    idleStallInp.addEventListener('input', () => {
+      if (idleStallInp.value) idleStallDrafts.set(project.slug, idleStallInp.value);
+      else idleStallDrafts.delete(project.slug);
+    });
+  }
+  if (idleStallBtn) {
+    idleStallBtn.addEventListener('click', async () => {
+      const promptText = idleStallInp?.value?.trim() || DEFAULT_IDLE_STALL_PROMPT;
+      idleStallBtn.disabled = true;
+      try {
+        await apiRetrySession(project.slug, promptText);
+        idleStallDrafts.delete(project.slug);
+        if (idleStallFb) {
+          idleStallFb.textContent = '已发送指令并要求主控挂出下一步门禁';
+          idleStallFb.classList.remove('wb-hidden', 'is-error', 'is-warn');
+        }
+        showToast('已唤醒主控继续推进', 'ok');
+        callbacks.onRefresh();
+      } catch (err) {
+        if (idleStallFb) {
+          idleStallFb.textContent = `发送失败：${err.message}`;
+          idleStallFb.classList.remove('wb-hidden', 'is-warn');
+          idleStallFb.classList.add('is-error');
+        }
+        showToast(`发送失败：${err.message}`, 'error');
+      } finally {
+        idleStallBtn.disabled = false;
       }
     });
   }

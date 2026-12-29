@@ -2570,6 +2570,47 @@ pre, code, kbd, samp {
   overflow-wrap: anywhere;
 }
 
+/* 暂停解封与无门禁停步待指示护眼暖琥珀卡片 */
+.wb-idle-stall-card {
+  background: #fdf6ec;
+  border-left: 3px solid var(--wb-amber);
+}
+
+.wb-paused-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.wb-paused-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 4px;
+  background: #fbe8c8;
+  border: 1px solid var(--wb-amber);
+  color: var(--wb-amber);
+  font-size: var(--wb-t-sm);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.wb-idle-stall-summary {
+  margin-top: 8px;
+  padding: 9px 12px;
+  background: var(--wb-right-card);
+  border: 1px solid var(--wb-right-line);
+  border-radius: 6px;
+  color: var(--wb-ink);
+  font-size: var(--wb-t-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  max-height: 150px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
 @media (max-width: 720px) {
   .wb-doc-toolbar {
     padding: 10px 14px;

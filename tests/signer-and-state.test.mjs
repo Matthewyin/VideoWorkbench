@@ -717,3 +717,102 @@ test("双画幅立项不重置历史选项，签批输入哈希与画幅状态�
   assert.equal("options" in runPy(WB_STATE, oldArgs).json.state, false);
   assert.equal("options" in runPy(WB_STATE, [...oldArgs, "--options-json", JSON.stringify(options)]).json.state, false);
 });
+
+test("wb_state patch 裸 blocked 自动合成解封门禁，恢复 running 时仅清理自动合成门禁", (t) => {
+  const { dir, slug } = createFixtureProject(t, "blocked-synth-demo");
+  fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "docs", "offline-plan.md"), "# 离线准备\n", "utf-8");
+  fs.writeFileSync(path.join(dir, "docs", "index.json"), "{}", "utf-8");
+  fs.writeFileSync(path.join(dir, "docs", "preview.png"), "png", "utf-8");
+  fs.writeFileSync(path.join(dir, "docs", "recheck.csv"), "a,b\n", "utf-8");
+  fs.writeFileSync(path.join(dir, "docs", "pack.zip"), "zip", "utf-8");
+  fs.writeFileSync(path.join(dir, "docs", "run.command"), "#!/bin/sh\n", "utf-8");
+  fs.writeFileSync(path.join(dir, ".env"), "KEY=1", "utf-8");
+
+  const initRes = runPy(WB_STATE, [
+    "init",
+    "--project",
+    dir,
+    "--slug",
+    slug,
+    "--skill",
+    "scenic-history-video",
+    "--title",
+    "暂停解封合成测试",
+  ]);
+  assert.equal(initRes.status, 0, initRes.stderr);
+
+  const blockedRes = runPy(WB_STATE, [
+    "patch",
+    "--project",
+    dir,
+    "--json",
+    JSON.stringify({
+      tracks: {
+        main: {
+          status: "blocked",
+          stage: "Step 3.1 · 三镜离线准备完成，生成暂停",
+          detail: "上游超时已暂停，等待决定下一步。",
+          latestOfflinePlan: "docs/offline-plan.md",
+          latestIndex: "docs/index.json",
+          latestPreview: "docs/preview.png",
+          latestRecheck: "docs/recheck.csv",
+          latestDraftZip: "docs/pack.zip",
+          runScript: "docs/run.command",
+          envPath: ".env",
+          escapePath: "../outside.md",
+          missingFile: "docs/not-exists.md",
+        },
+      },
+      pendingGate: null,
+    }),
+  ]);
+  assert.equal(blockedRes.status, 0, blockedRes.stderr);
+  const pg = blockedRes.json.state.pendingGate;
+  assert.ok(pg, "裸 blocked 必须自动合成 pendingGate");
+  assert.equal(pg.gateId, `${slug}-blocked-unblock`);
+  assert.equal(pg.kind, "blocked_resolution");
+  assert.equal(pg.scope, "unblock");
+  assert.equal(pg.autoSynthesized, true);
+  assert.equal(pg.title, "Step 3.1 · 三镜离线准备完成，生成暂停");
+  assert.equal(pg.description, "上游超时已暂停，等待决定下一步。");
+  assert.ok(pg.artifacts.includes("docs/offline-plan.md"));
+  assert.ok(pg.artifacts.includes("docs/pack.zip"));
+  assert.equal(pg.artifacts.includes("docs/run.command"), false);
+  assert.equal(pg.artifacts.includes(".env"), false);
+  assert.equal(pg.artifacts.includes("../outside.md"), false);
+  assert.equal(pg.artifacts.includes("docs/not-exists.md"), false);
+
+  // 恢复 running 且未传 pendingGate 时自动清理 autoSynthesized 门禁
+  const resumeRes = runPy(WB_STATE, [
+    "patch",
+    "--project",
+    dir,
+    "--json",
+    JSON.stringify({ tracks: { main: { status: "running", stage: "Step 3.2 · 继续推进" } } }),
+  ]);
+  assert.equal(resumeRes.status, 0, resumeRes.stderr);
+  assert.equal(resumeRes.json.state.pendingGate, null);
+
+  // 显式写入的非自动门禁，在 status 切为 running 时不得被误清
+  const explicitGate = { gateId: "explicit-1", kind: "engine_approval", scope: "flow-group", title: "手工挂出" };
+  const blockWithExplicit = runPy(WB_STATE, [
+    "patch",
+    "--project",
+    dir,
+    "--json",
+    JSON.stringify({ status: "blocked", pendingGate: explicitGate }),
+  ]);
+  assert.equal(blockWithExplicit.status, 0, blockWithExplicit.stderr);
+  assert.equal(blockWithExplicit.json.state.pendingGate.gateId, "explicit-1");
+
+  const runKeepExplicit = runPy(WB_STATE, [
+    "patch",
+    "--project",
+    dir,
+    "--json",
+    JSON.stringify({ status: "running" }),
+  ]);
+  assert.equal(runKeepExplicit.status, 0, runKeepExplicit.stderr);
+  assert.equal(runKeepExplicit.json.state.pendingGate.gateId, "explicit-1");
+});

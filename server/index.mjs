@@ -25,7 +25,7 @@ import {
   isValidListenHost,
   resolveSafeBaseUrl,
 } from "./lan-auth.mjs";
-import { createOrcaBridge, triggerPrefixForAgent } from "./orca-bridge.mjs";
+import { createOrcaBridge, PENDING_GATE_GUARD_LINE, triggerPrefixForAgent } from "./orca-bridge.mjs";
 import { renderQrSvg } from "./qr-svg.mjs";
 import { createRemoteProbe } from "./remote-probe.mjs";
 import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects, sortSummaries } from "./scanner.mjs";
@@ -270,8 +270,8 @@ function buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot
     parts.push(`展品 slug 为 ${options.supplementForLegacySlug}，先在 ${stateDir}/source 制作，通过审核后使用 shared/register-exhibit.mjs 注册到 ${projectPath}。禁止在展品目录创建 .workbench 或其他非交付文件。`);
   }
   const wbGuide = stateDir
-    ? `\n\n【制片台联动要求】工作台已在 ${stateDir}/.workbench/state.json 建立旁路跟踪：阶段推进、派发子 Agent 或挂起人工门禁时，请调用 \`python3 ${path.join(repoRoot, "scripts/wb_state.py")} patch --project "${stateDir}" --json '...'\` 同步实时进度与待拍板门禁；主人确认引擎门禁落签时共用 \`python3 ${path.join(repoRoot, "scripts/wb_sign.py")}\`。`
-    : "";
+    ? `\n\n【制片台联动要求】工作台已在 ${stateDir}/.workbench/state.json 建立旁路跟踪：阶段推进、派发子 Agent 或挂起人工门禁时，请调用 \`python3 ${path.join(repoRoot, "scripts/wb_state.py")} patch --project "${stateDir}" --json '...'\` 同步实时进度与待拍板门禁；主人确认引擎门禁落签时共用 \`python3 ${path.join(repoRoot, "scripts/wb_sign.py")}\`。${PENDING_GATE_GUARD_LINE}`
+    : `\n\n【制片台联动要求】${PENDING_GATE_GUARD_LINE}`;
   return `${parts.join("；")}\n\n需求：${brief}${wbGuide}`;
 }
 
@@ -292,6 +292,7 @@ function buildFailoverPrompt({ proj, hostId, oldSessionId, note, repoRoot = REPO
     "2. 请先只读读取项目目录下的 `.workbench/state.json`、`DECISIONS.md`、`HANDOFF.md`（若存在）、`reviews/` 及最新产物，核清已完成工序与当前断点。",
     "3. 直接从断点继续执行后续步骤，严禁重跑已通过且已落签的步骤；仅存草稿，禁止发布。",
     `4. 继续调用 \`python3 ${wbStateScript} patch --project "${projectDir}" --json '...'\` 同步实时进度与门禁；引擎门禁落签共用 \`python3 ${wbSignScript}\`。`,
+    `5. ${PENDING_GATE_GUARD_LINE}`,
   ];
   if (note) {
     lines.push("", `【主人补充要求】${note}`);
@@ -330,6 +331,7 @@ export function createWorkbenchServer({
   statePollMs = 2500,
   runtimePollMs = 8000,
   autoRetryDelayMs = 12000,
+  idleStallGraceMs = 15000,
 } = {}) {
   if (!isValidListenHost(host)) {
     throw new Error(`Refusing to bind invalid host "${host}". Only loopback, 0.0.0.0, ::, or a local network interface address is allowed.`);
@@ -356,6 +358,8 @@ export function createWorkbenchServer({
   let closed = false;
   let healthPollBusy = false;
   const sessionHealthMap = new Map();
+  const sessionIdleMap = new Map();
+  const lastSessionMessageAtMap = new Map();
   const retryTimers = new Map();
 
   function getRecoverySettings() {
@@ -397,15 +401,18 @@ export function createWorkbenchServer({
     const detailsBySlug = new Map();
     for (const [slug, detail] of scanned.detailsBySlug.entries()) {
       const alert = getPublicSessionAlert(slug);
-      detailsBySlug.set(slug, { ...detail, sessionAlert: alert });
+      const idleStall = sessionIdleMap.get(slug) || null;
+      detailsBySlug.set(slug, { ...detail, sessionAlert: alert, idleStall });
     }
     const projects = sortSummaries(
       scanned.projects.map((p) => {
         const alert = getPublicSessionAlert(p.slug);
+        const idleStall = sessionIdleMap.get(p.slug) || null;
         return {
           ...p,
           hasSessionAlert: Boolean(alert),
           sessionAlertState: alert?.state || null,
+          hasIdleStall: Boolean(idleStall),
         };
       }),
     );
@@ -471,6 +478,11 @@ export function createWorkbenchServer({
           consecutiveFailures: p.sessionAlert.consecutiveFailures,
           errorText: p.sessionAlert.errorText,
           nextRetryAt: p.sessionAlert.nextRetryAt,
+        } : null,
+        idleStall: p.idleStall ? {
+          state: p.idleStall.state,
+          stage: p.idleStall.stage,
+          lastAssistantText: p.idleStall.lastAssistantText,
         } : null,
         processDocsCount: Array.isArray(p.cabinets?.processDocs) ? p.cabinets.processDocs.length : 0,
         videosCount: Array.isArray(p.cabinets?.videos) ? p.cabinets.videos.length : 0,
@@ -703,11 +715,17 @@ export function createWorkbenchServer({
       const candidateSlugs = new Set(candidates.map((p) => p.slug));
       let changed = false;
 
-      // 清理已不再活跃或已更换状态的旧告警
+      // 清理已不再活跃或已更换状态的旧告警与孤儿停机记录
       for (const [slug] of sessionHealthMap) {
         if (!candidateSlugs.has(slug)) {
           cancelRetryTimer(slug);
           sessionHealthMap.delete(slug);
+          changed = true;
+        }
+      }
+      for (const [slug] of sessionIdleMap) {
+        if (!candidateSlugs.has(slug)) {
+          sessionIdleMap.delete(slug);
           changed = true;
         }
       }
@@ -720,6 +738,11 @@ export function createWorkbenchServer({
         if (prev && prev.sessionId !== sessionId) {
           cancelRetryTimer(slug);
           sessionHealthMap.delete(slug);
+          changed = true;
+        }
+        const prevIdle = sessionIdleMap.get(slug);
+        if (prevIdle && prevIdle.sessionId !== sessionId) {
+          sessionIdleMap.delete(slug);
           changed = true;
         }
         // 等待退避重试期间不重复递增计数或重复挂载定时器
@@ -736,7 +759,45 @@ export function createWorkbenchServer({
             sessionHealthMap.delete(slug);
             changed = true;
           }
+          // 侦测「会话已明确 done 但无门禁、无运行中子 Agent 且静置超宽限期」的孤儿停机
+          if (health.state === "done") {
+            const hasRunningSubagent = Array.isArray(proj.agents)
+              && proj.agents.some((a) => a?.status === "running" || a?.state === "running");
+            const updatedMs = Date.parse(proj.updatedAt || "");
+            const lastSentMs = lastSessionMessageAtMap.get(slug) || 0;
+            const latestActivityMs = Math.max(Number.isFinite(updatedMs) ? updatedMs : 0, lastSentMs);
+            const graceMs = Math.max(0, Number(idleStallGraceMs) || 0);
+            const idleElapsed = latestActivityMs > 0 ? Date.now() - latestActivityMs : graceMs + 1;
+            if (!hasRunningSubagent && idleElapsed >= graceMs) {
+              const curIdle = sessionIdleMap.get(slug);
+              const nextIdle = {
+                state: "idle_without_gate",
+                sessionId,
+                stage: proj.currentStageLabel || "",
+                lastAssistantText: health.lastAssistantText || "",
+                detectedAt: curIdle?.detectedAt || nowIso,
+              };
+              const sameIdle = curIdle
+                && curIdle.sessionId === nextIdle.sessionId
+                && curIdle.stage === nextIdle.stage
+                && curIdle.lastAssistantText === nextIdle.lastAssistantText;
+              if (!sameIdle) {
+                sessionIdleMap.set(slug, nextIdle);
+                changed = true;
+              }
+            } else if (sessionIdleMap.has(slug)) {
+              sessionIdleMap.delete(slug);
+              changed = true;
+            }
+          } else if (sessionIdleMap.has(slug)) {
+            sessionIdleMap.delete(slug);
+            changed = true;
+          }
           continue;
+        }
+        if (sessionIdleMap.has(slug)) {
+          sessionIdleMap.delete(slug);
+          changed = true;
         }
 
         const current = sessionHealthMap.get(slug);
@@ -1342,6 +1403,44 @@ export function createWorkbenchServer({
         const projectDir = proj.paths.main;
         const sessionId = proj.orca?.sessionId || null;
 
+        if (action === "unblock" || (scope === "unblock" && (action === "resume_handoff" || action === "approve"))) {
+          const cleanNote = String(note || "").trim();
+          const msg = cleanNote
+            ? `【解除暂停 · 下一步指令】${cleanNote}`
+            : "【解除暂停 · 继续推进】请从当前暂停节点继续推进下一步；若需我确认预算、核销旧单或选择方案，请直接在 .workbench/state.json 挂出明确的 pendingGate 供我在工作台拍板，切勿置空 pendingGate 裸停。";
+          let sendRes = null;
+          if (sessionId) {
+            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+            if (!sendRes.ok) {
+              const errMsg = sendRes.error || "orca_send_failed";
+              logServerError(req, pathname, 502, slug, errMsg);
+              return sendJson(res, 502, { ok: false, error: errMsg });
+            }
+          }
+          appendDecisionRow(projectDir, {
+            scope: "unblock",
+            decision: msg,
+            decider: "user (workbench)",
+            note: "unblocked",
+          });
+          if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
+            await gateSigner.patchState(projectDir, {
+              status: "running",
+              pendingGate: null,
+              lastRejectedGate: null,
+              tracks: { main: { status: "running" } },
+            });
+            await gateSigner.recordEvent(projectDir, "gate_unblocked", {
+              note: cleanNote || null,
+              sessionMessage: msg,
+            });
+          }
+          sessionIdleMap.delete(slug);
+          lastSessionMessageAtMap.set(slug, Date.now());
+          scheduleRefreshBroadcast("gate_unblocked");
+          return sendJson(res, 200, { ok: true, sentToSession: Boolean(sessionId), receiptId: sendRes?.receiptId || null });
+        }
+
         if (action === "approve") {
           const matchedGate = (proj.pendingGates || []).find((g) => g.scope === scope) || null;
           const signScope = normalizeSignScope(scope);
@@ -1557,6 +1656,8 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 502, slug, sendRes.error || "orca_send_failed");
           return sendJson(res, 502, sendRes);
         }
+        sessionIdleMap.delete(slug);
+        lastSessionMessageAtMap.set(slug, Date.now());
         return sendJson(res, 200, sendRes);
       }
 
@@ -1596,6 +1697,8 @@ export function createWorkbenchServer({
           });
         }
         sessionHealthMap.delete(slug);
+        sessionIdleMap.delete(slug);
+        lastSessionMessageAtMap.set(slug, Date.now());
         emitProjectUpdatedNow("session_manual_retry", slug);
         return sendJson(res, 200, { ok: true, receiptId: sendRes.receiptId || null });
       }
@@ -1696,6 +1799,8 @@ export function createWorkbenchServer({
         });
 
         sessionHealthMap.delete(slug);
+        sessionIdleMap.delete(slug);
+        lastSessionMessageAtMap.set(slug, Date.now());
         emitProjectUpdatedNow("session_switched", slug);
         return sendJson(res, 200, {
           ok: true,
@@ -2026,6 +2131,8 @@ export function createWorkbenchServer({
       }
       retryTimers.clear();
       sessionHealthMap.clear();
+      sessionIdleMap.clear();
+      lastSessionMessageAtMap.clear();
       for (const w of projectWatchers.values()) {
         try {
           w.close();

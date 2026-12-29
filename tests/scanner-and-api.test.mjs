@@ -3148,3 +3148,212 @@ test("orphan idle stall detection promotes done session without pendingGate and 
   const afterRetry = await httpRequest(`${baseUrl}/api/projects/${stalledSlug}`);
   assert.equal(afterRetry.json.project.idleStall, null);
 });
+
+test("右栏跨厂商异构盲审流与 budgets.gflow 点数预算台账渲染与逻辑", async () => {
+  const {
+    classifyAgentRole,
+    formatCompactModel,
+    formatProviderFamily,
+    analyzeAgents,
+    renderAgentsBlock,
+    renderBudgetBlock,
+  } = await import("../web/views/cockpit.mjs");
+
+  // 角色归类、厂商规范名与模型简称
+  assert.equal(classifyAgentRole({ role: "writer", label: "脚本执笔" }), "writer");
+  assert.equal(classifyAgentRole({ role: "worker", label: "第三章分镜细化" }), "writer");
+  assert.equal(classifyAgentRole({ role: "worker", label: "第三章复核", verdict: "PASS" }), "reviewer");
+  assert.equal(classifyAgentRole({ role: "bot-3", label: "工程审核" }), "reviewer");
+  assert.equal(formatProviderFamily("openai"), "OpenAI");
+  assert.equal(formatProviderFamily("zai"), "Z.AI");
+  assert.equal(formatCompactModel("gemini-4-neon", "antigravity"), "Neon");
+  assert.equal(formatCompactModel("gpt-6.3-astra", "codex"), "Astra");
+  assert.equal(formatCompactModel("claude-sonnet-5-6", "claude"), "Sonnet 5.6");
+
+  // a) status: completed 的 writer 显示「已交稿」，长句 verdict 不塞入状态槽
+  const longVerdict = "原稿四件验收，数量与动作歧义已在 r2 校订";
+  const singleWriterHtml = renderAgentsBlock({
+    slug: "demo-audit",
+    skill: "scenic-history-video",
+    agents: [
+      {
+        stage: "step2-narration",
+        role: "writer",
+        label: "口播稿执笔",
+        agent: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+        providerFamily: "google",
+        status: "completed",
+        verdict: longVerdict,
+        updatedAt: "2026-12-29T10:00:00Z",
+        reportPath: "docs/script-v2.md",
+      },
+    ],
+  }, true);
+  assert.match(singleWriterHtml, /<span class="wb-agent-status wb-pass">已交稿<\/span>/);
+  assert.doesNotMatch(singleWriterHtml, /待推进/);
+  assert.match(singleWriterHtml, new RegExp(`<div class="wb-agent-note">${longVerdict}</div>`));
+  assert.match(singleWriterHtml, /Google Neon \(high\)/);
+  assert.match(singleWriterHtml, /打开<\/button>/);
+
+  // b) & c) 按 updatedAt 最新倒序，超 5 条折叠；followUpOf 链化解历史 BLOCK，未化解 BLOCK 置顶高亮
+  const chainedProject = {
+    slug: "demo-chain",
+    skill: "scenic-history-video",
+    agents: [
+      {
+        dispatchId: "d-1",
+        stage: "step3-table-v9",
+        role: "bot-3",
+        label: "初审 v9",
+        model: "gpt-6.3-astra",
+        effort: "low",
+        providerFamily: "openai",
+        status: "completed",
+        verdict: "BLOCK",
+        updatedAt: "2026-12-28T01:00:00Z",
+      },
+      {
+        dispatchId: "d-2",
+        followUpOf: "d-1",
+        stage: "step3-table-v10",
+        role: "bot-3",
+        label: "复检 v10",
+        model: "gpt-6.3-astra",
+        providerFamily: "openai",
+        status: "completed",
+        verdict: "BLOCK",
+        updatedAt: "2026-12-28T05:00:00Z",
+      },
+      {
+        dispatchId: "d-3",
+        followUpOf: "d-2",
+        stage: "step3-table-audit-v10",
+        role: "bot-3",
+        label: "复检 v10 r2",
+        model: "gpt-6.3-astra",
+        providerFamily: "openai",
+        status: "completed",
+        verdict: "PASS",
+        updatedAt: "2026-12-28T09:00:00Z",
+      },
+      {
+        dispatchId: "d-4",
+        stage: "step2-voice",
+        role: "writer",
+        label: "二审改稿 r1",
+        model: "gemini-4-helium",
+        providerFamily: "google",
+        status: "completed",
+        updatedAt: "2026-12-29T08:00:00Z",
+      },
+      {
+        dispatchId: "d-5",
+        stage: "step2-voice",
+        role: "writer",
+        label: "二审改稿 r2",
+        model: "gemini-4-carbon",
+        providerFamily: "google",
+        status: "completed",
+        updatedAt: "2026-12-29T10:00:00Z",
+      },
+      {
+        dispatchId: "d-6",
+        stage: "step4-chunk",
+        role: "reviewer",
+        label: "分镜最新审查",
+        model: "gpt-6.3-astra",
+        providerFamily: "openai",
+        status: "completed",
+        verdict: "PASS",
+        updatedAt: "2026-12-29T12:00:00Z",
+      },
+      {
+        dispatchId: "d-7",
+        stage: "step1-route",
+        role: "reviewer",
+        label: "未解拦截项",
+        model: "claude-sonnet-5-6",
+        providerFamily: "anthropic",
+        status: "completed",
+        verdict: "BLOCK",
+        updatedAt: "2026-12-27T08:00:00Z",
+      },
+    ],
+  };
+
+  const chainAnalysis = analyzeAgents(chainedProject.agents);
+  // d) 同阶段两轮 writer 同为 Google 不误报碰撞
+  assert.equal(chainAnalysis.hasCollision, false);
+  // 未化解拦截排第一，其次按 updatedAt 最新倒序
+  assert.equal(chainAnalysis.items[0].dispatchId, "d-7");
+  assert.equal(chainAnalysis.items[0].statusText, "拦截");
+  assert.equal(chainAnalysis.items[1].dispatchId, "d-6");
+  assert.equal(chainAnalysis.items[2].dispatchId, "d-5");
+  // d-1 与 d-2 通过 followUpOf 链被 d-3 PASS 化解
+  const d1 = chainAnalysis.items.find((x) => x.dispatchId === "d-1");
+  const d2 = chainAnalysis.items.find((x) => x.dispatchId === "d-2");
+  assert.equal(d1.isResolvedBlock, true);
+  assert.equal(d1.statusText, "曾退修 · 已过");
+  assert.equal(d2.isResolvedBlock, true);
+  assert.equal(d2.statusText, "曾退修 · 已过");
+
+  const chainHtml = renderAgentsBlock(chainedProject, false, {
+    activeStep: { id: "step3_samples" },
+    activeStepCode: "S3",
+    agentsFilter: "all",
+    agentsHistoryOpen: false,
+  });
+  assert.match(chainHtml, /异构合规/);
+  assert.match(chainHtml, /查看更早记录（其余 2 条）/);
+  assert.match(chainHtml, /当前工序 \(S3\)/);
+  // 当前工序筛选仅保留 step3-*
+  const stepFilteredHtml = renderAgentsBlock(chainedProject, false, {
+    activeStep: { id: "step3_samples" },
+    activeStepCode: "S3",
+    agentsFilter: "step",
+  });
+  assert.match(stepFilteredHtml, /初审 v9/);
+  assert.doesNotMatch(stepFilteredHtml, /分镜最新审查/);
+  assert.doesNotMatch(stepFilteredHtml, /查看更早记录/);
+
+  // d) 同阶段 writer 与 reviewer 同为 Google（含 -audit 后缀归一）准确报碰撞
+  const collisionAnalysis = analyzeAgents([
+    { stage: "step3-table-v10", role: "writer", label: "执笔", providerFamily: "google", status: "completed" },
+    { stage: "step3-table-audit-v10", role: "reviewer", label: "盲审", providerFamily: "google", status: "completed", verdict: "PASS" },
+  ]);
+  assert.equal(collisionAnalysis.hasCollision, true);
+  const collisionHtml = renderAgentsBlock({
+    slug: "demo-hit",
+    skill: "scenic-history-video",
+    agents: [
+      { stage: "step3-table-v10", role: "writer", label: "执笔", providerFamily: "google", status: "completed" },
+      { stage: "step3-table-audit-v10", role: "reviewer", label: "盲审", providerFamily: "google", status: "completed", verdict: "PASS" },
+    ],
+  });
+  assert.match(collisionHtml, /同厂商碰撞需核查/);
+  assert.match(collisionHtml, /is-violation/);
+
+  // e) budgets.gflow 点数预算台账与余额快照渲染
+  const gflowHtml = renderBudgetBlock({
+    budgets: {
+      gflow: {
+        spentCredits: 42,
+        pendingCredits: 12,
+        activeLimit: 120,
+        hardLimit: 200,
+        estimatedVideoCredits: 159,
+        accountCap: 350,
+        balanceAtCheck: 24958,
+      },
+      twoStrikeAlerts: [],
+    },
+  });
+  assert.match(gflowHtml, /预算台账与止损警示/);
+  assert.match(gflowHtml, /Flow 当前档点数/);
+  assert.match(gflowHtml, /42 \+ 12 待核 \/ 120 点/);
+  assert.match(gflowHtml, /Flow 本片硬上限/);
+  assert.match(gflowHtml, /42 \+ 12 待核 \/ 200 点/);
+  assert.match(gflowHtml, /预计动态 159 点 · 跨片总限 350 点 · 余额快照 24,958 点/);
+});

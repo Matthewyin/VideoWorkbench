@@ -807,7 +807,18 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
   `;
 }
 
-function renderBudgetBlock(project) {
+function toFiniteNum(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function formatPoints(val) {
+  const n = toFiniteNum(val);
+  return n === null ? '' : n.toLocaleString('en-US');
+}
+
+export function renderBudgetBlock(project) {
   const b = project?.budgets;
   if (!b) return '';
   const items = [
@@ -820,8 +831,26 @@ function renderBudgetBlock(project) {
     const v = b[it.key];
     return v && (v.limit != null || Number(v.used) > 0 || Number(v.reserved) > 0);
   });
+
+  const gflow = b.gflow && typeof b.gflow === 'object' ? b.gflow : null;
+  const gSpent = gflow ? toFiniteNum(gflow.spentCredits) : null;
+  const gPending = gflow ? toFiniteNum(gflow.pendingCredits) : null;
+  const gActiveLimit = gflow ? toFiniteNum(gflow.activeLimit) : null;
+  const gApprovedLimit = gflow ? toFiniteNum(gflow.approvedCredits) : null;
+  const gTierLimit = gActiveLimit ?? gApprovedLimit;
+  const gHardLimit = gflow ? toFiniteNum(gflow.hardLimit) : null;
+  const gEstVideo = gflow ? toFiniteNum(gflow.estimatedVideoCredits) : null;
+  const gAccountCap = gflow ? toFiniteNum(gflow.accountCap) : null;
+  const gBalance = gflow ? toFiniteNum(gflow.balanceAtCheck) : null;
+  const hasGflow = Boolean(
+    gflow && (
+      gSpent !== null || gPending !== null || gTierLimit !== null ||
+      gHardLimit !== null || gEstVideo !== null || gAccountCap !== null || gBalance !== null
+    ),
+  );
+
   const alerts = Array.isArray(b.twoStrikeAlerts) ? b.twoStrikeAlerts : [];
-  if (!hasAny && alerts.length === 0) return '';
+  if (!hasAny && !hasGflow && alerts.length === 0) return '';
 
   const meters = items.map((it) => {
     const v = b[it.key];
@@ -842,6 +871,47 @@ function renderBudgetBlock(project) {
     `;
   }).join('');
 
+  let gflowHtml = '';
+  if (hasGflow) {
+    const spentVal = gSpent ?? 0;
+    const pendingVal = gPending ?? 0;
+    const usageLabel = `${formatPoints(spentVal)}${pendingVal > 0 ? ` + ${formatPoints(pendingVal)} 待核` : ''}`;
+    const renderFlowMeter = (label, limitVal) => {
+      const pct = limitVal > 0 ? Math.min(100, Math.round(((spentVal + pendingVal) / limitVal) * 100)) : 0;
+      const fillClass = pct >= 90 ? 'is-red' : (pct >= 70 ? 'is-amber' : 'is-green');
+      return `
+        <div class="wb-meter">
+          <div class="wb-meter-head">
+            <span>${label}</span>
+            <span>${usageLabel} / ${formatPoints(limitVal)} 点</span>
+          </div>
+          <div class="wb-meter-track"><div class="wb-meter-fill ${fillClass}" style="width:${pct}%;"></div></div>
+        </div>
+      `;
+    };
+    const flowMeters = [];
+    if (gTierLimit !== null) flowMeters.push(renderFlowMeter('Flow 当前档点数', gTierLimit));
+    if (gHardLimit !== null && gHardLimit !== gTierLimit) flowMeters.push(renderFlowMeter('Flow 本片硬上限', gHardLimit));
+    if (flowMeters.length === 0 && (spentVal > 0 || pendingVal > 0)) {
+      flowMeters.push(`
+        <div class="wb-meter">
+          <div class="wb-meter-head">
+            <span>Flow 已消耗点数</span>
+            <span>${usageLabel} 点</span>
+          </div>
+        </div>
+      `);
+    }
+    const metaParts = [];
+    if (gEstVideo !== null) metaParts.push(`预计动态 ${formatPoints(gEstVideo)} 点`);
+    if (gAccountCap !== null) metaParts.push(`跨片总限 ${formatPoints(gAccountCap)} 点`);
+    if (gBalance !== null) metaParts.push(`余额快照 ${formatPoints(gBalance)} 点`);
+    gflowHtml = `
+      ${flowMeters.join('')}
+      ${metaParts.length > 0 ? `<p class="wb-budget-meta">${escapeHtml(metaParts.join(' · '))}</p>` : ''}
+    `;
+  }
+
   const alertHtml = alerts.length > 0
     ? alerts.map((a) => `<div class="wb-feedback is-error" style="margin-top:8px;">两轮止损警示：${escapeHtml(typeof a === 'string' ? a : (a.message || JSON.stringify(a)))}</div>`).join('')
     : '';
@@ -850,12 +920,299 @@ function renderBudgetBlock(project) {
     <div class="wb-right-section">
       <h3 class="wb-h3">预算台账与止损警示</h3>
       ${meters}
+      ${gflowHtml}
       ${alertHtml}
     </div>
   `;
 }
 
-function renderAgentsBlock(project, isLoopback = false) {
+const PROVIDER_DISPLAY_MAP = new Map([
+  ['google', 'Google'],
+  ['openai', 'OpenAI'],
+  ['anthropic', 'Anthropic'],
+  ['deepseek', 'DeepSeek'],
+  ['kimi', 'Kimi'],
+  ['xai', 'xAI'],
+  ['zai', 'Z.AI'],
+]);
+
+const MODEL_SHORT_MAP = new Map([
+  ['gemini-4-neon', 'Neon'],
+  ['gemini-4-helium', 'Helium'],
+  ['gemini-4-carbon', 'Carbon'],
+  ['gemini-2.5-pro', 'Gemini 2.5 Pro'],
+  ['gpt-6.3-astra', 'Astra'],
+  ['claude-sonnet-5-6', 'Sonnet 5.6'],
+  ['claude-sonnet-4', 'Sonnet 4'],
+]);
+
+const BLOCK_VERDICTS = new Set(['BLOCK', 'FAIL', 'REJECTED']);
+const PASS_VERDICTS = new Set(['PASS', 'APPROVED']);
+
+export function classifyAgentRole(a) {
+  const roleRaw = `${a?.role || ''} ${a?.reelRole || ''}`.trim();
+  const labelRaw = String(a?.label || '').trim();
+  const verdictUpper = String(a?.verdict || '').trim().toUpperCase();
+  if (/reviewer|audit|qc|t3|bot-[34]|审|复核|复检/i.test(roleRaw)) return 'reviewer';
+  if (/writer|author|执笔|编剧|撰稿/i.test(roleRaw)) return 'writer';
+  if (PASS_VERDICTS.has(verdictUpper) || BLOCK_VERDICTS.has(verdictUpper)) return 'reviewer';
+  if (/执笔|改稿|重设计|细化|重排/.test(labelRaw) && !/审|复核|复检/.test(labelRaw)) return 'writer';
+  return 'other';
+}
+
+function roleShortLabel(roleKind) {
+  if (roleKind === 'writer') return '执笔';
+  if (roleKind === 'reviewer') return '盲审';
+  return '协作者';
+}
+
+export function formatProviderFamily(family) {
+  const raw = String(family || '').trim();
+  const key = raw.toLowerCase();
+  if (!key || key === 'other') return raw || 'other';
+  return PROVIDER_DISPLAY_MAP.get(key) || raw;
+}
+
+export function formatCompactModel(model, agent) {
+  const rawModel = String(model || '').trim();
+  if (!rawModel) return String(agent || '').trim() || '未定';
+  const lowered = rawModel.toLowerCase();
+  const bare = lowered.includes('/') ? lowered.split('/').pop() : lowered;
+  return MODEL_SHORT_MAP.get(lowered) || MODEL_SHORT_MAP.get(bare) || rawModel;
+}
+
+export function normalizeCollisionStage(stage) {
+  const s = String(stage || '').trim().toLowerCase();
+  if (!s) return 'default';
+  return s.replace(/[-_](?:audit|review)(?=(?:[-_]v\d+|[-_]r\d+|[-_]recheck|[-_]retry)?$)/i, '');
+}
+
+function normalizeBaseStage(stage) {
+  const norm = normalizeCollisionStage(stage);
+  if (norm === 'default') return 'default';
+  let cur = norm;
+  while (true) {
+    const next = cur.replace(/[-_](?:r\d+|recheck\d*|retry\d*|v\d+)$/i, '');
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur || norm;
+}
+
+function matchAgentStepId(skill, stage) {
+  const s = String(stage || '').trim().toLowerCase();
+  if (!s) return null;
+  if (skill === 'cooking-process-video') {
+    if (/minitool|^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65/.test(s)) return 'minitool';
+    if (/(^|[-_.:/])(gate\s*1|plan|route|budget|phase\s*0|step\s*0|step\s*1)/.test(s)) return 'gate1_plan';
+    if (/(^|[-_.:/])(gate\s*2|animatic|storyboard|comp|voice|narration|step\s*2)/.test(s)) return 'gate2_animatic';
+    if (/(^|[-_.:/])(gate\s*3|hero|sample|trial|step\s*3)/.test(s)) return 'gate3_hero';
+    if (/(^|[-_.:/])(gate\s*4|final|master|cover|title|step\s*4|step\s*5|step\s*6)/.test(s)) return 'gate4_final';
+    return null;
+  }
+  if (skill === 'artifact-teardown-video') {
+    if (/^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65|minitool/.test(s)) return 'step65_minitool';
+    if (/^phase\s*[-_.]?\s*0/.test(s)) return 'phase0';
+    if (/^step\s*[-_.]?\s*1/.test(s) || /research|dimension|route/.test(s)) return 'step1';
+    if (/provider/.test(s)) return 'phase0';
+    if (/^step\s*[-_.]?\s*2/.test(s) || /model[-_]?3d|3d[-_]?model/.test(s)) return 'step2_3d';
+    if (/^step\s*[-_.]?\s*3/.test(s) || /preview|animatic|keyframe|sample/.test(s)) return 'step3_pre';
+    if (/^step\s*[-_.]?\s*4/.test(s) || /render|chunk/.test(s)) return 'step4_render';
+    if (/^step\s*[-_.]?\s*5/.test(s) || /final|master|seam|music/.test(s)) return 'step5_master';
+    if (/^step\s*[-_.]?\s*6|cover|title/.test(s)) return 'step6_cover';
+    return null;
+  }
+  if (/^step\s*[-_.]?\s*5\s*[-_.]?\s*5|^step55|archival/.test(s)) return 'step55_archival';
+  if (/^step\s*[-_.]?\s*6\s*[-_.]?\s*5|^step65|minitool/.test(s)) return 'step65_minitool';
+  if (/wechat[-_]?photo|sticker|newspic/.test(s)) return 'wechat_photos';
+  if (/^phase\s*[-_.]?\s*0/.test(s)) return 'phase0';
+  if (/^step\s*[-_.]?\s*1\s*[-_.]?\s*5|^step\s*[-_.]?\s*1|route/.test(s)) return 'step1';
+  if (/provider/.test(s)) return 'phase0';
+  if (/^step\s*[-_.]?\s*2|narration|script|voice|tts/.test(s)) return 'step2_voice';
+  if (/^step\s*[-_.]?\s*3|sample|visual|\b3d\b|3d[-_]|map|g?flow/.test(s)) return 'step3_samples';
+  if (/^step\s*[-_.]?\s*4|^c\d+|chunk/.test(s)) return 'step4_chunks';
+  if (/^step\s*[-_.]?\s*5|music|master/.test(s)) return 'step5_master';
+  if (/^step\s*[-_.]?\s*6|title|cover/.test(s)) return 'step6_cover';
+  if (/^step\s*[-_.]?\s*7|draft/.test(s)) return 'step7_drafts';
+  return null;
+}
+
+function parseTimestampMs(raw) {
+  if (!raw) return null;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function dateKeyLocal(ms) {
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+function formatCompactTime(ms, refDateKey) {
+  if (ms === null) return '';
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  if (refDateKey && dateKeyLocal(ms) === refDateKey) {
+    return `${hh}:${mi}`;
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+export function analyzeAgents(rawAgents) {
+  const agents = Array.isArray(rawAgents) ? rawAgents : [];
+  const items = agents.map((a, idx) => {
+    const roleKind = classifyAgentRole(a);
+    const famKey = String(a?.providerFamily || '').trim().toLowerCase();
+    const rawState = String(a?.status || a?.state || '').trim().toLowerCase();
+    const verdictRaw = String(a?.verdict || '').trim();
+    const verdictUpper = verdictRaw.toUpperCase();
+    const ts = parseTimestampMs(a?.updatedAt);
+    return {
+      raw: a,
+      idx,
+      roleKind,
+      roleShort: roleShortLabel(roleKind),
+      famKey,
+      famDisplay: formatProviderFamily(a?.providerFamily),
+      rawState,
+      verdictRaw,
+      verdictUpper,
+      ts,
+      collisionStage: normalizeCollisionStage(a?.stage),
+      baseStage: normalizeBaseStage(a?.stage),
+      dispatchId: String(a?.dispatchId || '').trim(),
+      followUpOf: String(a?.followUpOf || '').trim(),
+      isCollision: false,
+      isResolvedBlock: false,
+      isActiveBlock: false,
+      isRunning: rawState === 'running' || rawState === 'working',
+      statusText: '待推进',
+      statusCls: 'wb-muted-text',
+      noteText: '',
+    };
+  });
+
+  // 同阶段同时存在执笔与盲审且厂商家族相同（非空非 other）才判定碰撞
+  const byStage = new Map();
+  for (const it of items) {
+    if (!byStage.has(it.collisionStage)) byStage.set(it.collisionStage, []);
+    byStage.get(it.collisionStage).push(it);
+  }
+  let hasCollision = false;
+  for (const [, group] of byStage) {
+    const writers = group.filter((x) => x.roleKind === 'writer' && x.famKey && x.famKey !== 'other');
+    const reviewers = group.filter((x) => x.roleKind === 'reviewer' && x.famKey && x.famKey !== 'other');
+    for (const w of writers) {
+      for (const r of reviewers) {
+        if (w.famKey === r.famKey) {
+          w.isCollision = true;
+          r.isCollision = true;
+          hasCollision = true;
+        }
+      }
+    }
+  }
+
+  // 构建 followUpOf 链并向上追溯所有被后续 PASS/APPROVED 化解的历史节点
+  const parentByDispatch = new Map();
+  for (const it of items) {
+    if (it.dispatchId && it.followUpOf) {
+      parentByDispatch.set(it.dispatchId, it.followUpOf);
+    }
+  }
+  const resolvedDispatchIds = new Set();
+  for (const it of items) {
+    if (!PASS_VERDICTS.has(it.verdictUpper)) continue;
+    let cur = it.followUpOf;
+    const visited = new Set();
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      resolvedDispatchIds.add(cur);
+      cur = parentByDispatch.get(cur) || '';
+    }
+  }
+
+  const passedReviewers = items.filter((x) => x.roleKind === 'reviewer' && PASS_VERDICTS.has(x.verdictUpper));
+
+  for (const it of items) {
+    const isBlockVerdict = BLOCK_VERDICTS.has(it.verdictUpper);
+    if (isBlockVerdict) {
+      const resolvedByChain = Boolean(it.dispatchId && resolvedDispatchIds.has(it.dispatchId));
+      const resolvedByStage = !resolvedByChain && it.baseStage !== 'default' && passedReviewers.some((later) => {
+        if (later.idx === it.idx || later.baseStage !== it.baseStage) return false;
+        if (later.ts !== null && it.ts !== null && later.ts !== it.ts) return later.ts > it.ts;
+        return later.idx > it.idx;
+      });
+      if (resolvedByChain || resolvedByStage) {
+        it.isResolvedBlock = true;
+      } else {
+        it.isActiveBlock = true;
+      }
+    }
+
+    const isDoneState = it.rawState === 'completed' || it.rawState === 'done';
+    const isLongVerdict = it.verdictRaw.length > 8;
+    if (isLongVerdict) {
+      it.noteText = it.verdictRaw;
+    }
+
+    if (it.isRunning) {
+      it.statusText = '执行中';
+      it.statusCls = 'wb-run';
+    } else if (it.isActiveBlock) {
+      it.statusText = '拦截';
+      it.statusCls = 'wb-bad';
+    } else if (it.isResolvedBlock) {
+      it.statusText = '曾退修 · 已过';
+      it.statusCls = 'wb-muted-text';
+    } else if (PASS_VERDICTS.has(it.verdictUpper)) {
+      it.statusText = '通过';
+      it.statusCls = 'wb-pass';
+    } else if (isLongVerdict) {
+      if (isDoneState) {
+        it.statusText = it.roleKind === 'writer' ? '已交稿' : '已完成';
+        it.statusCls = 'wb-pass';
+      } else {
+        it.statusText = '待推进';
+        it.statusCls = 'wb-muted-text';
+      }
+    } else if (it.verdictRaw) {
+      it.statusText = it.verdictRaw;
+      it.statusCls = isDoneState ? 'wb-pass' : '';
+    } else if (isDoneState) {
+      it.statusText = it.roleKind === 'writer' ? '已交稿' : '已完成';
+      it.statusCls = 'wb-pass';
+    } else {
+      it.statusText = '待推进';
+      it.statusCls = 'wb-muted-text';
+    }
+  }
+
+  // 活跃项（执行中、未化解拦截、异构碰撞）置顶；其余按 updatedAt 倒序，平手按原下标倒序
+  const sorted = [...items].sort((a, b) => {
+    const aUrgent = a.isRunning || a.isActiveBlock || a.isCollision ? 1 : 0;
+    const bUrgent = b.isRunning || b.isActiveBlock || b.isCollision ? 1 : 0;
+    if (aUrgent !== bUrgent) return bUrgent - aUrgent;
+    if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return b.ts - a.ts;
+    if (a.ts !== null && b.ts === null) return -1;
+    if (a.ts === null && b.ts !== null) return 1;
+    return b.idx - a.idx;
+  });
+
+  const writerFams = [...new Set(items.filter((x) => x.roleKind === 'writer' && x.famKey && x.famKey !== 'other').map((x) => x.famDisplay))];
+  const reviewerFams = [...new Set(items.filter((x) => x.roleKind === 'reviewer' && x.famKey && x.famKey !== 'other').map((x) => x.famDisplay))];
+  const maxTs = items.reduce((acc, x) => (x.ts !== null && (acc === null || x.ts > acc) ? x.ts : acc), null);
+  const refDateKey = maxTs !== null ? dateKeyLocal(maxTs) : '';
+
+  return { items: sorted, total: items.length, hasCollision, writerFams, reviewerFams, refDateKey };
+}
+
+export function renderAgentsBlock(project, isLoopback = false, options = {}) {
   const agents = Array.isArray(project?.agents) ? project.agents : [];
   if (agents.length === 0) {
     return `
@@ -866,66 +1223,112 @@ function renderAgentsBlock(project, isLoopback = false) {
     `;
   }
 
-  // 检测同阶段不同角色是否发生 Provider 家族碰撞
-  const byStage = new Map();
-  for (const a of agents) {
-    const key = a.stage || 'default';
-    if (!byStage.has(key)) byStage.set(key, []);
-    byStage.get(key).push(a);
+  const analysis = analyzeAgents(agents);
+  const summaryParts = [];
+  if (analysis.writerFams.length > 0) summaryParts.push(`${escapeHtml(analysis.writerFams.join('/'))} 执笔`);
+  if (analysis.reviewerFams.length > 0) summaryParts.push(`${escapeHtml(analysis.reviewerFams.join('/'))} 盲审`);
+  if (analysis.hasCollision) {
+    summaryParts.push('<span class="wb-bad">同厂商碰撞需核查</span>');
+  } else if (analysis.writerFams.length > 0 || analysis.reviewerFams.length > 0) {
+    summaryParts.push('<span class="wb-pass">异构合规</span>');
   }
-  const collisions = new Set();
-  for (const [, group] of byStage) {
-    const famMap = new Map();
-    for (const a of group) {
-      const fam = String(a.providerFamily || '').toLowerCase();
-      if (!fam || fam === 'other') continue;
-      if (famMap.has(fam)) {
-        collisions.add(a);
-        collisions.add(famMap.get(fam));
-      } else {
-        famMap.set(fam, a);
-      }
-    }
-  }
+  summaryParts.push(`共 ${analysis.total} 条`);
 
-  const rows = agents.map((a) => {
+  const activeStep = options.activeStep || null;
+  const activeStepId = activeStep?.id || '';
+  const activeStepCode = options.activeStepCode || '';
+  const filterMode = options.agentsFilter === 'step' ? 'step' : 'all';
+  const historyOpen = Boolean(options.agentsHistoryOpen);
+
+  const filtered = filterMode === 'step' && activeStepId
+    ? analysis.items.filter((it) => matchAgentStepId(project?.skill, it.raw?.stage) === activeStepId)
+    : analysis.items;
+
+  const stepTabLabel = activeStepCode ? `当前工序 (${activeStepCode})` : '当前工序';
+
+  const renderEntry = (it) => {
+    const a = it.raw;
     const roleText = a.label || a.reelRole || a.role || '成员';
-    const isHit = collisions.has(a);
+    const modelShort = formatCompactModel(a.model, a.agent);
+    const effortText = String(a.effort || '').trim();
+    const modelDisplay = effortText ? `${modelShort} (${effortText})` : modelShort;
+    const fullModelTitle = [a.agent, a.model, a.effort].filter(Boolean).join(' · ');
+    const timeText = formatCompactTime(it.ts, analysis.refDateKey);
+    const vendorDisplay = it.famKey && it.famKey !== 'other' ? it.famDisplay : '';
+    const modelChunk = vendorDisplay ? `${vendorDisplay} ${modelDisplay}` : modelDisplay;
+    const metaText = [it.roleShort, modelChunk, timeText].filter(Boolean).join(' · ');
+
+    const hasReport = isSafeRelDocPath(a.reportPath);
+    const hasReview = isSafeRelDocPath(a.reviewPath);
     const docRefs = [
-      { label: '报告', path: a.reportPath },
-      { label: '审核', path: a.reviewPath },
-    ].filter((d) => isSafeRelDocPath(d.path));
-    const docLinksHtml = docRefs.length > 0
-      ? docRefs.map((d) => {
-        const href = docUrlFor(project.slug, d.path);
-        const fileName = String(d.path).split('/').pop() || d.label;
-        return `
-          <div class="wb-agent-links">
-            <span class="wb-agent-doc-name">${escapeHtml(d.label)}：</span>
-            <a class="wb-doc-link" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(fileName)}</a>
-            ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(project.slug)}" data-open-local-path="${escapeHtml(d.path)}">本地应用</button>` : ''}
-          </div>
-        `;
-      }).join('')
-      : '';
+      hasReport ? { label: hasReview ? '稿件' : '', path: a.reportPath } : null,
+      hasReview ? { label: hasReport ? '复检' : '', path: a.reviewPath } : null,
+    ].filter(Boolean);
+
+    const docsHtml = docRefs.map((d) => {
+      const href = docUrlFor(project.slug, d.path);
+      const fileName = String(d.path).split('/').pop() || d.path;
+      return `
+        <div class="wb-agent-doc-row">
+          ${d.label ? `<span class="wb-agent-doc-tag">${escapeHtml(d.label)}</span>` : ''}
+          <a class="wb-doc-link wb-agent-doc-link" href="${escapeHtml(href)}" target="_blank" rel="noopener" title="${escapeHtml(d.path)}">${escapeHtml(fileName)}</a>
+          ${isLoopback ? `<button type="button" class="wb-inline-action" data-open-local-root="${escapeHtml(project.slug)}" data-open-local-path="${escapeHtml(d.path)}">打开</button>` : ''}
+        </div>
+      `;
+    }).join('');
+
+    const itemCls = [
+      'wb-agent-item',
+      it.isRunning ? 'is-running' : '',
+      it.isActiveBlock ? 'is-blocked' : '',
+      it.isCollision ? 'is-violation' : '',
+    ].filter(Boolean).join(' ');
+
     return `
-      <tr class="${isHit ? 'is-violation' : ''}">
-        <td>${escapeHtml(roleText)}${docLinksHtml}</td>
-        <td>${escapeHtml(a.model || a.agent || '未定')}</td>
-        <td class="${isHit ? 'wb-bad' : ''}">${escapeHtml(a.providerFamily || 'other')}</td>
-        <td class="${statusClass(a.verdict || a.state)}">${escapeHtml(a.verdict || statusLabel(a.state || 'pending'))}</td>
-      </tr>
+      <article class="${itemCls}">
+        <div class="wb-agent-row-top">
+          <span class="wb-agent-title">${escapeHtml(roleText)}</span>
+          <span class="wb-agent-status ${it.statusCls}">${escapeHtml(it.statusText)}</span>
+        </div>
+        <div class="wb-agent-meta" title="${escapeHtml(fullModelTitle)}">${escapeHtml(metaText)}</div>
+        ${it.noteText ? `<div class="wb-agent-note">${escapeHtml(it.noteText)}</div>` : ''}
+        ${docsHtml}
+      </article>
     `;
-  }).join('');
+  };
+
+  let bodyHtml = '';
+  if (filtered.length === 0) {
+    bodyHtml = `<p class="wb-subtext wb-agents-empty">当前工序暂无审计记录，可切回「全部最新」查看全部 ${analysis.total} 条。</p>`;
+  } else {
+    const visible = filtered.slice(0, 5);
+    const rest = filtered.slice(5);
+    bodyHtml = `
+      <div class="wb-agents-list">
+        ${visible.map(renderEntry).join('')}
+      </div>
+      ${rest.length > 0 ? `
+        <details class="wb-details wb-agents-more" id="wbAgentsHistoryDetails" ${historyOpen ? 'open' : ''}>
+          <summary>查看更早记录（其余 ${rest.length} 条）</summary>
+          <div class="wb-agents-more-list">
+            ${rest.map(renderEntry).join('')}
+          </div>
+        </details>
+      ` : ''}
+    `;
+  }
 
   return `
-    <div class="wb-right-section">
-      <h3 class="wb-h3">跨厂商异构盲审</h3>
-      <table class="wb-table">
-        <thead><tr><th>职责</th><th>模型</th><th>厂商</th><th>结论</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-      ${collisions.size > 0 ? '<p class="wb-feedback is-error">检测到同阶段存在同厂商家族重复审查，请人工核查。</p>' : ''}
+    <div class="wb-right-section" id="wbAgentsSection">
+      <div class="wb-agents-head">
+        <h3 class="wb-h3" style="margin:0;">跨厂商异构盲审</h3>
+        <div class="wb-seg wb-agents-seg" role="tablist" aria-label="筛选审计记录">
+          <button type="button" class="wb-seg-item" role="tab" aria-selected="${filterMode === 'all'}" data-agents-filter="all">全部最新</button>
+          <button type="button" class="wb-seg-item" role="tab" aria-selected="${filterMode === 'step'}" data-agents-filter="step">${escapeHtml(stepTabLabel)}</button>
+        </div>
+      </div>
+      <p class="wb-agents-summary">${summaryParts.join(' · ')}</p>
+      ${bodyHtml}
     </div>
   `;
 }
@@ -1138,6 +1541,16 @@ export function renderCockpit(container, project, uiState, callbacks) {
   container.style.setProperty('--wb-left-w', `${curLeftW}px`);
   container.style.setProperty('--wb-right-w', `${curRightW}px`);
 
+  const activeStepIdx = Math.max(0, steps.findIndex((s) => s.id === activeStep?.id));
+  const activeStepDisp = activeStep ? formatStepDisplay(activeStep, activeStepIdx, activeStep.group === 'branch') : null;
+
+  // 同项目重绘（SSE 刷新或筛选切换）时保留左右侧栏及历史抽屉滚动位置
+  const sameProjectRender = container?.dataset?.activeSlug === project.slug;
+  const prevLeftScroll = sameProjectRender ? (container.querySelector('.wb-left-scroll')?.scrollTop || 0) : 0;
+  const prevRightScroll = sameProjectRender ? (container.querySelector('.wb-pane-right')?.scrollTop || 0) : 0;
+  const prevMoreScroll = sameProjectRender ? (container.querySelector('.wb-agents-more-list')?.scrollTop || 0) : 0;
+  if (container?.dataset) container.dataset.activeSlug = project.slug;
+
   container.innerHTML = `
     <aside class="wb-pane-left" aria-label="影片工序与分叉交付轨">
       <div class="wb-left-header">
@@ -1190,12 +1603,30 @@ export function renderCockpit(container, project, uiState, callbacks) {
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
       ${renderSessionAlertPanel(project, uiState)}
       ${renderGatePanel(project, activeGate, activeDraft, Boolean(uiState.isLoopback))}
-      ${renderAgentsBlock(project, Boolean(uiState.isLoopback))}
+      ${renderAgentsBlock(project, Boolean(uiState.isLoopback), {
+        activeStep,
+        activeStepCode: activeStepDisp?.code || '',
+        agentsFilter: uiState.agentsFilter || 'all',
+        agentsHistoryOpen: Boolean(uiState.agentsHistoryOpen),
+      })}
       ${renderRemoteBlock(project)}
       ${renderBudgetBlock(project)}
       ${renderMessagesBlock(project, uiState)}
     </aside>
   `;
+
+  if (prevLeftScroll > 0) {
+    const el = container.querySelector('.wb-left-scroll');
+    if (el) el.scrollTop = prevLeftScroll;
+  }
+  if (prevRightScroll > 0) {
+    const el = container.querySelector('.wb-pane-right');
+    if (el) el.scrollTop = prevRightScroll;
+  }
+  if (prevMoreScroll > 0) {
+    const el = container.querySelector('.wb-agents-more-list');
+    if (el) el.scrollTop = prevMoreScroll;
+  }
 
   // 绑定双分隔条拖拽调宽（Pointer Events + 双击复位 + 方向键微调）
   const getLiveWidths = () => ({
@@ -1565,6 +1996,19 @@ export function renderCockpit(container, project, uiState, callbacks) {
         // 忽略不支持光标恢复的环境异常
       }
     }
+  }
+
+  // 绑定跨厂商异构盲审筛选分段控制器与更早记录折叠记忆
+  container.querySelectorAll('[data-agents-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      callbacks.onAgentsFilterChange?.(btn.dataset.agentsFilter === 'step' ? 'step' : 'all');
+    });
+  });
+  const agentsHistoryEl = container.querySelector('#wbAgentsHistoryDetails');
+  if (agentsHistoryEl) {
+    agentsHistoryEl.addEventListener('toggle', () => {
+      callbacks.onAgentsHistoryToggle?.(agentsHistoryEl.open);
+    });
   }
 
   // 绑定手动刷新远端探针

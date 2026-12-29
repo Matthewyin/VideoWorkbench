@@ -99,6 +99,8 @@ const state = {
   leftPaneWidth: initialPaneWidths.left,
   rightPaneWidth: initialPaneWidths.right,
   branchesOpen: true,
+  agentsFilter: 'all',
+  agentsHistoryOpen: false,
   canvasZoom: 1,
   canvasPanX: 0,
   canvasPanY: 0,
@@ -416,6 +418,13 @@ function renderActiveView() {
     onBranchesToggle: (isOpen) => {
       state.branchesOpen = Boolean(isOpen);
     },
+    onAgentsFilterChange: (mode) => {
+      state.agentsFilter = mode === 'step' ? 'step' : 'all';
+      renderActiveView();
+    },
+    onAgentsHistoryToggle: (isOpen) => {
+      state.agentsHistoryOpen = Boolean(isOpen);
+    },
     onCanvasTransformChange: ({ zoom, panX, panY, mediaKey }) => {
       state.canvasZoom = zoom;
       state.canvasPanX = panX;
@@ -582,6 +591,8 @@ async function loadDetail(slug, refresh = false) {
       const nextProject = res.project || null;
       const isSwitch = state.activeDetail?.slug !== slug;
       if (isSwitch) {
+        state.agentsHistoryOpen = false;
+        state.agentsFilter = 'all';
         state.aspect = nextProject?.tracksSummary?.find((t) => t.id === 'main')?.versions?.[0]?.aspect ||
           (nextProject?.canvas?.width > nextProject?.canvas?.height ? '16x9' : '9x16');
         state.activeLens = '';
@@ -653,6 +664,8 @@ async function selectProject(slug) {
   state.canvasPanY = 0;
   state.canvasMediaKey = '';
   state.rulerUserToggled = false;
+  state.agentsHistoryOpen = false;
+  state.agentsFilter = 'all';
   await loadDetail(slug);
 }
 

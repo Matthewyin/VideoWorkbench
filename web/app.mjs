@@ -9,6 +9,7 @@ import {
   apiAgents,
   apiProjects,
   apiProjectDetail,
+  apiUsage,
   setAuthRequiredHandler,
   subscribeEvents,
   copyText,
@@ -17,6 +18,7 @@ import {
   skillLabel,
 } from './views/api.mjs';
 import { renderCockpit, renderRemoteBlock, bindProbeButton } from './views/cockpit.mjs';
+import { renderUsage, bindUsage } from './views/usage.mjs';
 import { renderLightbox } from './views/lightbox.mjs';
 import { renderSlate } from './views/slate.mjs';
 import { stepVideoByFrame, extractGateAttachments } from './views/inspector.mjs';
@@ -834,6 +836,16 @@ async function enterAuthenticatedApp() {
       scheduleRefresh(data?.slug);
     },
     onRuntimeTick: (data) => {
+      const usagePanel = document.getElementById('wbUsage');
+      const project = state.activeDetail;
+      if (usagePanel && project?.usage && !document.hidden) {
+        apiUsage(project.slug).then(({ usage }) => {
+          if (!usagePanel.isConnected || state.activeDetail !== project || JSON.stringify(project.usage) === JSON.stringify(usage)) return;
+          project.usage = usage;
+          usagePanel.outerHTML = renderUsage(usage, usagePanel);
+          bindUsage(document.getElementById('wbUsage'), project.slug, () => loadDetail(project.slug, true));
+        }).catch(() => {});
+      }
       const probeInfo = data?.probes?.[state.activeSlug]
         || (data?.slug === state.activeSlug ? data?.remote : null)
         || null;

@@ -211,6 +211,10 @@ export async function apiProjects(refresh = false) {
 }
 
 // 4. 项目详情
+export async function apiUsage(slug) {
+  return requestJson(`/api/projects/${encodeURIComponent(slug)}/work/usage`);
+}
+
 export async function apiProjectDetail(slug, refresh = false) {
   return requestJson(`/api/projects/${encodeURIComponent(slug)}${refresh ? '?refresh=1' : ''}`);
 }
@@ -220,29 +224,31 @@ export async function apiProjectMessages(slug) {
   return requestJson(`/api/projects/${encodeURIComponent(slug)}/messages`);
 }
 
-// 5. 新片立项或历史旧片单补
-export async function apiLaunchProject(payload) {
-  return requestJson('/api/projects/launch', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+// 网络中断后保留本次意图的编号，明确成功或拒绝后下一次点击生成新编号。
+const pendingIntents = new Map();
+async function submitIntent(url, payload) {
+  const key = JSON.stringify([url, payload]);
+  const eventId = pendingIntents.get(key) || crypto.getRandomValues(new Uint32Array(4)).join('-');
+  pendingIntents.set(key, eventId);
+  try {
+    const response = await requestJson(url, { method: 'POST', body: JSON.stringify({ ...payload, eventId }) });
+    pendingIntents.delete(key);
+    return response;
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500) pendingIntents.delete(key);
+    throw error;
+  }
 }
 
-// 6. 门禁拍板与打回
-export async function apiDecideGate(slug, payload) {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}/gates/decide`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-
-// 7. 直接向专属会话发送消息
-export async function apiSendMessage(slug, text) {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}/message`, {
-    method: 'POST',
-    body: JSON.stringify({ text }),
-  });
-}
+export const apiFinish = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/work/finish`, payload);
+export const apiHandoff = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/work/handoff`, payload);
+export const apiResumeWork = (slug, resumeOf) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/session/retry`, {prompt:'继续',resumeOf});
+export const apiConfirmStart = payload => submitIntent('/api/projects/launch/confirm',payload);
+export const apiWorkDispatch = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/work/dispatch`, payload);
+export const apiWorkEvent = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/work/event`, payload);
+export const apiLaunchProject = payload => submitIntent('/api/projects/launch', payload);
+export const apiDecideGate = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/gates/decide`, payload);
+export const apiSendMessage = (slug, text) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/message`, { text });
 
 // 7a. 上传附件或画布抓帧
 export async function apiUploadAttachments(slug, files) {
@@ -252,29 +258,9 @@ export async function apiUploadAttachments(slug, files) {
   });
 }
 
-// 7a-2. 轻量发消息/传图/附带画布帧给主控会话
-export async function apiSendSessionMessage(slug, payload) {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/message`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-
-// 7b. 手动一键唤醒原主控会话
-export async function apiRetrySession(slug, prompt = '继续') {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/retry`, {
-    method: 'POST',
-    body: JSON.stringify({ prompt }),
-  });
-}
-
-// 7c. 一键换宿主/模型原地接力续跑
-export async function apiSwitchSessionModel(slug, payload) {
-  return requestJson(`/api/projects/${encodeURIComponent(slug)}/session/switch-model`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
+export const apiSendSessionMessage = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/session/message`, payload);
+export const apiRetrySession = (slug, prompt = '继续') => submitIntent(`/api/projects/${encodeURIComponent(slug)}/session/retry`, { prompt });
+export const apiSwitchSessionModel = (slug, payload) => submitIntent(`/api/projects/${encodeURIComponent(slug)}/session/switch-model`, payload);
 
 // 7d. 更新异常停机自动退避重试偏好
 export async function apiUpdateRecoverySettings(payload) {

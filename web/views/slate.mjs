@@ -6,6 +6,7 @@ import {
   statusClass,
   skillLabel,
   apiLaunchProject,
+  apiConfirmStart,
   apiAddRoot,
   apiDeleteRoot,
   showToast,
@@ -31,6 +32,8 @@ function buildEffortOptions(model) {
 }
 
 export function renderSlate(container, state, callbacks) {
+  const confirmations=new Map([...container.querySelectorAll('form[data-start]')].map(form=>
+    [form.dataset.start,Object.fromEntries(new FormData(form))]));
   const saved = [...container.querySelectorAll('#newSkill, #newBrief, [id^="opt"], [data-delivery]')]
     .map((el) => ({ id: el.id, value: el.value, checked: el.checked }));
   const hosts = Array.isArray(state.agentsInfo?.hosts) ? state.agentsInfo.hosts : [];
@@ -150,6 +153,17 @@ export function renderSlate(container, state, callbacks) {
     </div>
 
     <div class="wb-portfolio-list">
+      ${(state.bootstrap?.pendingStarts || []).map(j=>`
+        <form class="wb-usage" data-start="${j.id}">
+          <h2 class="wb-h2">立项待核 · ${escapeHtml(j.slug)}</h2>
+          <p>${escapeHtml(j.reason)}。请在原工作区查证，核销不会重新发送。</p>
+          <label>处理方式<select class="wb-input" name="action"><option value="confirmed">核对原聊天并补建档案</option>
+            ${!j.candidate && !j.receiptId ? '<option value="not_sent">已核实未投递</option>':''}</select></label>
+          <label>原会话<textarea class="wb-textarea" rows="2" name="sessionId">${escapeHtml(j.candidate || '')}</textarea></label>
+          <label>原回执<textarea class="wb-textarea" rows="2" name="receiptId">${escapeHtml(j.receiptId || '')}</textarea></label>
+          <label>核验依据<input class="wb-input" required maxlength="300" name="result"></label>
+          <button class="wb-btn-secondary">核销立项</button>
+        </form>`).join('')}
       <h2 class="wb-h2">跨盘纳管片库</h2>
       <p class="wb-subtext" style="margin-bottom:10px;">历史旧片保持零写入只读保护，点击可直接进入驾驶舱审阅或从独立目录发起单补。</p>
 
@@ -237,6 +251,21 @@ export function renderSlate(container, state, callbacks) {
     callbacks.onLaunchModelChange(e.target.value);
   });
 
+  for (const form of container.querySelectorAll('form[data-start]')) {
+    for (const [name,value] of Object.entries(confirmations.get(form.dataset.start) || {})) form.elements.namedItem(name).value=value;
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      const btn=form.querySelector('button');
+      btn.disabled=true;
+      try {
+        await apiConfirmStart({...Object.fromEntries(new FormData(form)),id:form.dataset.start});
+        showToast('已核销，未重发','ok');
+        callbacks.onRefresh();
+      } catch (err) {showToast(err.message,'error');}
+      finally {btn.disabled=false;}
+    };
+  }
+
   // 提交立项
   container.querySelector('#launchFilmBtn')?.addEventListener('click', async () => {
     const brief = container.querySelector('#newBrief')?.value?.trim() || '';
@@ -283,6 +312,10 @@ export function renderSlate(container, state, callbacks) {
       showToast(`新片 ${res.slug || ''} 已启动`, 'ok');
       callbacks.onProjectLaunched(res.slug);
     } catch (err) {
+      if (err.status >= 500) {
+        showToast('请在片库核对立项结果，勿重复提交','error');
+        callbacks.onRefresh();
+      }
       if (fb) {
         fb.textContent = `立项失败：${err.message}`;
         fb.classList.remove('wb-hidden');

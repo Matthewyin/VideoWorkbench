@@ -266,7 +266,7 @@ function loadDefaultTemplates() {
   return { ...FALLBACK_TOKENS, ...parsed };
 }
 
-export function getConfiguredRoots(db) {
+function configuredDefaults() {
   let defaults = getDefaultRootDefs();
   const envRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
   if (envRoots) {
@@ -276,7 +276,7 @@ export function getConfiguredRoots(db) {
         defaults = parsed.map((item) =>
           typeof item === "string"
             ? { path: item, kind: item.includes("minitool") ? "minitool" : item.includes("travel") ? "travel" : "video", external: isExternalPath(item) }
-            : { path: item.path, kind: item.kind || "video", external: Boolean(item.external ?? isExternalPath(item.path)) },
+            : { path: item.path, worktreeId: item.worktreeId, kind: item.kind || "video", external: Boolean(item.external ?? isExternalPath(item.path)) },
         );
       }
     } catch {
@@ -292,6 +292,23 @@ export function getConfiguredRoots(db) {
     }
   }
 
+  return defaults;
+}
+
+// 跨盘直跑只接受服务端根目录声明。客户端新增的监控目录和请求参数不能授权映射。
+export function directWorktreeForRoot(root) {
+  const defaults = configuredDefaults();
+  const entries = defaults.filter(r => realpathSafe(r.path) === root.realPath);
+  if (!entries.some(r => r.worktreeId !== undefined)) return undefined;
+  const id = entries[0].worktreeId;
+  if (entries.length !== 1 || defaults.filter(r => r.worktreeId === id).length !== 1 ||
+      entries[0].path !== root.path || root.custom ||
+      typeof id !== "string" || !id.trim() || id !== id.trim()) return null;
+  return id;
+}
+
+export function getConfiguredRoots(db) {
+  const defaults = configuredDefaults();
   const custom = db ? db.listCustomRoots().map((r) => ({ path: r.path, kind: r.kind, external: isExternalPath(r.path), custom: true })) : [];
   const all = [...defaults, ...custom];
 
@@ -1335,6 +1352,8 @@ function buildPendingGates({ wbState, renderManifest, reviewScopes, readOnlyLega
       gates.push({
         gateId: pg.gateId || `gate-${slug}-${pg.scope}`,
         kind: pg.kind || "engine_approval",
+        version: pg.version ?? pg.revision ?? null,
+        reviewId: pg.reviewId ?? null,
         scope: pg.scope,
         title: pg.title || `${pg.scope} 待拍板`,
         description: pg.description || "请核验当前阶段产物并确认放行或打回返修。",
@@ -1552,7 +1571,8 @@ function scanSingleProject({ slug, mainDir, kind, isExternal, archivalDir, tool,
     pendingGates,
   });
 
-  const dbSession = db ? db.getSession(slug) : null;
+  const binding = db ? db.getSession(slug) : null;
+  const dbSession = binding?.projectPath && realpathSafe(binding.projectPath) !== realpathSafe(mainDir) ? null : binding;
   const sessionId = dbSession?.sessionId || wbState?.orca?.pmSessionId || wbState?.orca?.sessionId || null;
   const chatId = dbSession?.chatId || wbState?.orca?.pmChatId || wbState?.orca?.chatId || null;
   const itemId = dbSession?.itemId ?? wbState?.orca?.pmItemId ?? wbState?.orca?.itemId ?? null;
@@ -1806,11 +1826,9 @@ export function stripToSummary(detail) {
   return summary;
 }
 
-export function scanAllProjects({ db, orcaSessionMap = null, remoteProbe = null }) {
-  const roots = getConfiguredRoots(db);
-  const externalVolumeMounted = isExternalVolumeMounted(roots);
-  const templates = loadDefaultTemplates();
-
+// 展示按短名合并，发件核验须保留每一个不同的真实目录。
+export function discoverProjects(roots) {
+  const candidatesBeforeMerge = [];
   const mainDirs = new Map();      // slug -> { dir, kind, external, realPath }
   const archivalDirs = new Map();  // baseSlug -> dir
   const minitoolDirs = new Map();  // slug -> dir
@@ -1846,12 +1864,23 @@ export function scanAllProjects({ db, orcaSessionMap = null, remoteProbe = null 
       if (c.slug.endsWith("-archival")) {
         const base = c.slug.slice(0, -"-archival".length);
         archivalDirs.set(base, c.dir);
-      } else if (!mainDirs.has(c.slug)) {
+      } else {
+        candidatesBeforeMerge.push({slug:c.slug,paths:{main:c.dir}});
+        if (mainDirs.has(c.slug)) continue;
         mainDirs.set(c.slug, { dir: c.dir, kind: root.kind, external: root.external, realPath: real });
       }
     }
   }
 
+  return {mainDirs, archivalDirs, minitoolDirs, candidatesBeforeMerge};
+}
+
+export function scanAllProjects({ db, orcaSessionMap = null, remoteProbe = null }) {
+  const roots = getConfiguredRoots(db);
+  const externalVolumeMounted = isExternalVolumeMounted(roots);
+  const templates = loadDefaultTemplates();
+
+  const {mainDirs, archivalDirs, minitoolDirs} = discoverProjects(roots);
   const detailsBySlug = new Map();
   for (const [slug, info] of mainDirs.entries()) {
     const archivalDir = archivalDirs.get(slug) || null;

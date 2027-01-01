@@ -42,7 +42,7 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
 }
 
-function createFakeOrcaStub(binDir) {
+function createFakeOrcaStub(binDir, directories = []) {
   const logFile = path.join(binDir, "orca-calls.jsonl");
   const stubPath = path.join(binDir, "orca.cjs");
   const script = `#!/usr/bin/env node
@@ -69,7 +69,9 @@ if (args[0] === "agent" && args[1] === "installed") {
       ];
   console.log(JSON.stringify({ ok: true, result: { agent: ag, models } }));
 } else if (args[0] === "worktree" && args[1] === "ps") {
-  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+  console.log(JSON.stringify({ ok: true, result: { worktrees: ${JSON.stringify(directories.map(dir => ({
+    worktreeId:"registered-"+path.basename(dir), path:dir, hostId:"local", isArchived:false, agents:[]
+  })))} } }));
 } else if (args[0] === "agent" && args[1] === "launch") {
   const seq = (fs.readFileSync(${JSON.stringify(logFile)}, "utf8").trim().split("\\n").length);
   const sid = "orca_session_id:11111111-2222-3333-4444-" + String(seq).padStart(12, "0");
@@ -138,7 +140,7 @@ test("scanner aggregation, legacy zero-write, offline fallback, security, range 
   fs.mkdirSync(minitoolRoot, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
-  const { stubPath, logFile } = createFakeOrcaStub(binDir);
+  const { stubPath, logFile } = createFakeOrcaStub(binDir, [videoRoot]);
 
   // 夹具 1：现代 scenic-history-video + 同级 -archival + 同名 xhs-minitools
   const wumenDir = path.join(travelRoot, "projects", "wumen");
@@ -326,27 +328,45 @@ test("scanner aggregation, legacy zero-write, offline fallback, security, range 
     assert.notEqual(l1.json.sessionId, l2.json.sessionId);
 
     // 10. 门禁打回与批准闭环（若 scripts/wb_sign.py 已落盘则验证落签）
-    const rej = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
+    const rejectGate = () => httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
       method: "POST",
       headers: { "x-workbench-csrf": csrf },
-      json: { scope: "C02", action: "reject", note: "第 2100 帧字幕偏右" },
+      json: { gateId: "gate-wumen-C02", signature: sigC02, scope: "C02", action: "reject", note: "第 2100 帧字幕偏右" },
     });
-    assert.equal(rej.status, 200);
+    // 原主控宿主缺测，不能在已占用 Carbon 的项目未结束时推测为轻量路由。
+    const paused = await rejectGate();
+    assert.equal(paused.status,409);
+    assert.match(paused.json.error,/Carbon/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(wumenDir, ".workbench", "state.json"))).pendingGate.scope,"C02");
+    const started = app.db.getKv("dispatch_ledger").jobs.find(j=>j.session===l1.json.sessionId);
+    const completed = await httpRequest(`${baseUrl}/api/projects/zhengyangmen/work/event`, {
+      method:"POST", headers:{"x-workbench-csrf":csrf},
+      json:{action:"done",id:started.id,sessionId:started.session,eventId:"launch-finished",result:"已核对立项文件"},
+    });
+    assert.equal(completed.status,200,JSON.stringify(completed.json));
+    const rej = await rejectGate();
+    assert.equal(rej.status, 200,JSON.stringify(rej.json));
     assert.equal(rej.json.sentToSession, true);
 
     if (fs.existsSync(path.resolve("scripts/wb_sign.py"))) {
+      const stateFile = path.join(wumenDir, ".workbench", "state.json");
+      const fresh = JSON.parse(fs.readFileSync(stateFile));
+      fresh.pendingGate = { scope:"C02", gateId:"C02-reissued", kind:"engine_approval", signature:sigC02 };
+      writeJson(stateFile, fresh);
       const appRes = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
         method: "POST",
         headers: { "x-workbench-csrf": csrf },
-        json: { scope: "C02", action: "approve", signature: sigC02 },
+        json: { gateId:"C02-reissued", scope: "C02", action: "approve", signature: sigC02 },
       });
       assert.equal(appRes.status, 200, JSON.stringify(appRes.json));
       assert.equal(fs.existsSync(path.join(wumenDir, "reviews", "C02-user.json")), true);
 
+      fresh.pendingGate = { scope:"music-0", gateId:"music-0", kind:"engine_approval", signature:"b".repeat(64) };
+      writeJson(stateFile,fresh);
       const musicRes = await httpRequest(`${baseUrl}/api/projects/wumen/gates/decide`, {
         method: "POST",
         headers: { "x-workbench-csrf": csrf },
-        json: { scope: "music-0", action: "approve", signature: "b".repeat(64) },
+        json: { gateId:"music-0", scope: "music-0", action: "approve", signature: "b".repeat(64) },
       });
       assert.equal(musicRes.status, 200, JSON.stringify(musicRes.json));
       const musicMd = fs.readFileSync(path.join(wumenDir, "reviews", "music-0-user.md"), "utf8");
@@ -358,7 +378,7 @@ test("scanner aggregation, legacy zero-write, offline fallback, security, range 
     const launches = calls.filter((a) => a[0] === "agent" && a[1] === "launch");
     assert.equal(launches.length, 2);
     assert.ok(launches[0].includes(process.env.WORKBENCH_PM_WORKSPACE || "folder:pm-workspace"));
-    assert.ok(launches[1].some((a) => a.startsWith("path:")));
+    assert.equal(launches[1][launches[1].indexOf("--worktree")+1],"registered-video");
 
     // 12. 验证旧片目录在全流程结束后仍 100% 零改动
     assert.deepEqual(snapshotDirTree(legacyDir), legacyBefore);
@@ -534,7 +554,8 @@ test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补�
   const video = path.join(tmp, "video");
   const tools = path.join(tmp, "xhs-minitools");
   const dataDir = path.join(tmp, "data");
-  const { stubPath, logFile } = createFakeOrcaStub(tmp);
+  const halls = ["scenic", "artifact", "cooking"];
+  const { stubPath, logFile } = createFakeOrcaStub(tmp, halls.map(kind=>path.join(tools,kind+"-collection")));
   const agentRoot = path.join(tmp, "agents");
   const template = path.join(agentRoot, "references/video-production/templates/design-tokens.json");
   const prev = { WORKBENCH_DEFAULT_ROOTS: process.env.WORKBENCH_DEFAULT_ROOTS, WORKBENCH_AGENTS_ROOT: process.env.WORKBENCH_AGENTS_ROOT };
@@ -545,7 +566,6 @@ test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补�
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, typeof data === "string" ? data : JSON.stringify(data));
   }
-  const halls = ["scenic", "artifact", "cooking"];
   for (const kind of halls) {
     writeJson(path.join(tools, kind + "-collection", "collection.json"), { category: kind, exhibits: [] });
     file(kind + "-old/output/legacy.mp4");
@@ -655,7 +675,7 @@ test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补�
     assert.equal(res.json.projectPath, path.join(hall, "exhibits", slug));
     assert.ok(res.json.stateDir.startsWith(dataDir + path.sep));
     assert.ok(fs.existsSync(path.join(res.json.stateDir, ".workbench", "state.json")));
-    const call = fs.readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line).args).find((args) => args.includes("path:" + hall));
+    const call = fs.readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line).args).find((args) => args[1]==="launch" && args[args.indexOf("--worktree")+1]==="registered-"+path.basename(hall));
     assert.ok(call);
     assert.ok(call[call.indexOf("--prompt") + 1].includes(res.json.stateDir + "/.workbench"));
   }
@@ -663,7 +683,7 @@ test("SEAM-01 至 07 未出片、回执优先级、局部机检、三馆单补�
   assert.deepEqual([snapshotDirTree(video), snapshotDirTree(tools)], before);
 });
 
-test("立项失败不留空壳、空壳目录可重入、非空目录仍返回409、direct模式匹配主工作区与对象错误字符串化", async (t) => {
+test("立项失败不留空壳、空壳目录可重入、非空目录仍返回409、direct模式仅匹配真实父目录与对象错误字符串化", async (t) => {
   const tmp = fixtureDir("wb-launch-regression-");
   const travelRoot = path.join(tmp, "external-drive", "travel");
   const videoRoot = path.join(tmp, "external-drive", "video");
@@ -673,6 +693,7 @@ test("立项失败不留空壳、空壳目录可重入、非空目录仍返回40
   fs.mkdirSync(videoRoot, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
+  fs.mkdirSync(path.join(tmp,"foreign","travel"),{recursive:true});
   const failFlag = path.join(binDir, "fail-launch");
   const logFile = path.join(binDir, "orca-calls.jsonl");
   const stubPath = path.join(binDir, "orca-reg.cjs");
@@ -683,9 +704,8 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args }) + "\\n");
 
 if (args[0] === "worktree" && args[1] === "ps") {
   console.log(JSON.stringify({ ok: true, result: { worktrees: [
-    { worktreeId: "wt-travel-child::workspace:sub", path: "/fake-coding/travel-sub/travel", agents: [] },
-    { worktreeId: "wt-travel-main", path: "/fake-coding/travel", agents: [] },
-    { worktreeId: "wt-video-main", path: "/fake-coding/video", agents: [] }
+    { worktreeId: "unrelated", path: ${JSON.stringify(path.join(tmp,"foreign","travel"))}, hostId:"local", isArchived:false, agents:[] },
+    { worktreeId: "registered-parent", path: ${JSON.stringify(path.dirname(travelRoot))}, hostId:"local", isArchived:false, agents:[] }
   ] } }));
 } else if (args[0] === "agent" && args[1] === "launch") {
   if (fs.existsSync(${JSON.stringify(failFlag)})) {
@@ -753,7 +773,7 @@ if (args[0] === "worktree" && args[1] === "ps") {
   const failedCalls = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
   const failedLaunch = failedCalls.find((a) => a[0] === "agent" && a[1] === "launch");
   assert.ok(failedLaunch);
-  assert.equal(failedLaunch[failedLaunch.indexOf("--worktree") + 1], "wt-travel-main");
+  assert.equal(failedLaunch[failedLaunch.indexOf("--worktree") + 1], "registered-parent");
   assert.equal(failedLaunch.includes("--model"), false);
   const launchPrompt = failedLaunch[failedLaunch.indexOf("--prompt") + 1];
   assert.ok(launchPrompt.includes(path.join(fs.realpathSync(travelRoot), "da-zhong-si")));
@@ -776,6 +796,8 @@ if (args[0] === "worktree" && args[1] === "ps") {
     },
   });
   assert.equal(reuseRes.status, 200, JSON.stringify(reuseRes.json));
+  const launches=fs.readFileSync(logFile,"utf8").trim().split("\n").map(l=>JSON.parse(l).args).filter(a=>a[1]==="launch");
+  assert.deepEqual(launches.map(a=>a[a.indexOf("--worktree")+1]),["registered-parent","registered-parent"]);
   assert.equal(fs.existsSync(path.join(orphanDir, ".workbench", "state.json")), true);
 
   // 3. 含真实文件的已存在目录仍严格返回 409 与中文 message
@@ -810,7 +832,7 @@ test("选型门禁「自定义指定」校验、消息防冲突与落盘闭环",
   const failSendFlag = path.join(binDir, "fail-send");
   const patchedStub = fs.readFileSync(stubPath, "utf8").replace(
     'else if (args[0] === "agent" && args[1] === "send") {',
-    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "orca_send_down" })); process.exit(1); }`,
+    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "delivery_refused" })); process.exit(1); }`,
   );
   fs.writeFileSync(stubPath, patchedStub, { mode: 0o755 });
   const projDir = path.join(travelRoot, "projects", "custom-site");
@@ -967,7 +989,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const failSendFlag = path.join(binDir, "fail-send");
   const patchedStub = fs.readFileSync(stubPath, "utf8").replace(
     'else if (args[0] === "agent" && args[1] === "send") {',
-    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "orca_send_down" })); process.exit(1); }`,
+    `else if (args[0] === "agent" && args[1] === "send") {\n  if (fs.existsSync(${JSON.stringify(failSendFlag)})) { console.log(JSON.stringify({ ok: false, error: "delivery_refused" })); process.exit(1); }`,
   );
   fs.writeFileSync(stubPath, patchedStub, { mode: 0o755 });
 
@@ -1033,7 +1055,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const emptyReject = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers,
-    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: "   " },
+    json: { gateId: initGate.gateId, signature:sigV1, scope: "voice", action: "reject", note: "   " },
   });
   assert.equal(emptyReject.status, 400);
   assert.equal(emptyReject.json.error, "reject_note_required");
@@ -1044,7 +1066,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const failReject = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers,
-    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: "第三句语气过快" },
+    json: { gateId: initGate.gateId, signature:sigV1, scope: "voice", action: "reject", note: "第三句语气过快" },
   });
   assert.equal(failReject.status, 502);
   assert.equal(failReject.json.ok, false);
@@ -1059,7 +1081,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const okRejectVoice = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers,
-    json: { gateId: initGate.gateId, scope: "voice", action: "reject", note: voiceNote },
+    json: { gateId: initGate.gateId, signature:sigV1, scope: "voice", action: "reject", note: voiceNote },
   });
   assert.equal(okRejectVoice.status, 200);
   // 不带 ?refresh=1 立刻读取详情与列表，确保旧缓存已在写返回前失效
@@ -1086,7 +1108,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const okRejectC01 = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers,
-    json: { gateId: "gate-rework-site-C01", scope: "C01", action: "reject", note: c01Note },
+    json: { gateId: "gate-rework-site-C01", signature:sigV1, scope: "C01", action: "reject", note: c01Note },
   });
   assert.equal(okRejectC01.status, 200);
 
@@ -1121,7 +1143,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
 
   const missingCsrf = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
-    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+    json: { scope: "C01", gateId:"gate-rework-site-C01", signature:sigV2, action:"approve" },
   });
   assert.equal(missingCsrf.status, 403);
   assert.equal(missingCsrf.json.error, "csrf_invalid");
@@ -1129,7 +1151,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const wrongCsrf = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers: { "x-workbench-csrf": "0".repeat(48) },
-    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+    json: { scope: "C01", gateId:"gate-rework-site-C01", signature:sigV2, action:"approve" },
   });
   assert.equal(wrongCsrf.status, 403);
   assert.equal(wrongCsrf.json.error, "csrf_invalid");
@@ -1137,7 +1159,7 @@ test("门禁打回状态切换闭环、分段旧签名抑制与 CSRF 跨重启�
   const okAfterRestart = await httpRequest(`${baseUrl}/api/projects/rework-site/gates/decide`, {
     method: "POST",
     headers: { "x-workbench-csrf": firstCsrf },
-    json: { scope: "C01", action: "select_option", selectedOption: "opt-a" },
+    json: { scope: "C01", gateId:"gate-rework-site-C01", signature:sigV2, action:"approve" },
   });
   assert.equal(okAfterRestart.status, 200, JSON.stringify(okAfterRestart.json));
   assert.equal(JSON.parse(fs.readFileSync(path.join(projDir, ".workbench", "state.json"), "utf8")).lastRejectedGate, null);
@@ -1284,6 +1306,36 @@ test("局域网动态白名单、本机免密、口令/扫码 30 天免登、限
   // 携扫码 Cookie 外部访问 /api/projects 返回 200；外部查 /api/lan-info 不泄露口令；调 rotate 返回 403
   const extProjects = await httpRequest(`${baseUrl}/api/projects`, { headers: { Host: mdnsHost, Cookie: qrCookiePair } });
   assert.equal(extProjects.status, 200);
+
+  const lanDir = path.join(videoRoot, "projects", "lan-demo");
+  const privateSid = "orca_session_id:89abcdef-0123-4567-89ab-0123456789ab";
+  writeJson(path.join(lanDir, ".workbench", "state.json"), {
+    schema: 1, slug: "lan-demo", skill: "artifact-teardown-video", orca: { sessionId: privateSid },
+    pendingGate:{scope:"budget",kind:"provider_selection",artifacts:[{relPath:"a.md",receiptId:"private-art",context:{prompt:"private-prompt"}}],
+      candidateModels:[{agent:"codex",model:"model-a",context:{prompt:"private-choice"}}],routeOptions:[{id:"A",title:"方案",receiptId:"private-route"}]},
+    lastRejectedGate:{scope:"cover",note:"private-note",context:{prompt:"private-nested"}},
+    budgets:{paidCalls:[{requestId:"private-paid"}],video:{limit:20,receiptId:"private-budget"}},
+    agents: [{ role:"审核", lastAssistantText:"private-demo", context:{prompt:"private-2"}, receiptId:"private-3" }],
+  });
+  fs.writeFileSync(path.join(lanDir, "HANDOFF.md"), "- 本地私有回执");
+  const lanHeaders = { Host: mdnsHost, Cookie: qrCookiePair };
+  const detail = await httpRequest(`${baseUrl}/api/projects/lan-demo?refresh=1&withMessages=1`, { headers: lanHeaders });
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.project.usage.sessions[0].calls, null);
+  assert.equal(detail.json.project.pendingGates[0].artifacts[0].relPath,"a.md");
+  assert.equal(detail.json.project.pendingGates[0].candidateModels[0].model,"model-a");
+  assert.equal(detail.json.project.pendingGates[0].routeOptions[0].title,"方案");
+  for (const data of [detail.json, (await httpRequest(baseUrl+"/api/projects", {headers:lanHeaders})).json]) {
+    assert.doesNotMatch(JSON.stringify(data), /本地私有回执|stub ready|orca_session_id:89abcdef|private-demo|private-2|private-3|private-note|private-nested|private-paid|private-budget|private-art|private-prompt|private-choice|private-route/);
+  }
+  for (const url of ["/api/projects/lan-demo/messages", "/api/doc?root=lan-demo&path=HANDOFF.md", "/api/media?root=lan-demo&path=HANDOFF.md"]) {
+    assert.equal((await httpRequest(baseUrl + url, { headers: lanHeaders })).status, 403);
+  }
+  const denied = await httpRequest(`${baseUrl}/api/projects/lan-demo/work/dispatch`, {
+    method: "POST", headers: { ...lanHeaders, "x-workbench-csrf": app.csrfToken }, json: {},
+  });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.error, "loopback_only");
 
   const extLanInfo = await httpRequest(`${baseUrl}/api/lan-info`, { headers: { Host: mdnsHost, Cookie: qrCookiePair } });
   assert.equal(extLanInfo.status, 200);
@@ -1720,7 +1772,7 @@ test("普通确认门禁自定义备注透传至 Orca 会话且保留规范签�
   const resCustom = await httpRequest(`${baseUrl}/api/projects/demo-confirm/gates/decide`, {
     method: "POST",
     headers: { "x-workbench-csrf": csrf },
-    json: { scope: "script", action: "approve", signature: sigScript, note: customNote },
+    json: { gateId:"gate-demo-script", scope: "script", action: "approve", signature: sigScript, note: customNote },
   });
   assert.equal(resCustom.status, 200, JSON.stringify(resCustom.json));
 
@@ -1766,7 +1818,7 @@ test("普通确认门禁自定义备注透传至 Orca 会话且保留规范签�
   const resEmpty = await httpRequest(`${baseUrl}/api/projects/demo-confirm/gates/decide`, {
     method: "POST",
     headers: { "x-workbench-csrf": csrf },
-    json: { scope: "C01", action: "approve", signature: sigC01, note: "" },
+    json: { gateId:"gate-demo-C01", scope: "C01", action: "approve", signature: sigC01, note: "" },
   });
   assert.equal(resEmpty.status, 200, JSON.stringify(resEmpty.json));
 
@@ -2072,7 +2124,7 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
   const badSigRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
     method: "POST",
     headers,
-    json: { scope: "step3-flow-prep-v1", action: "approve", signature: "not-hex", decisionText: longApproveText },
+    json: { gateId:"gate-step3-flow-prep", scope: "step3-flow-prep-v1", action: "approve", signature: "not-hex", decisionText: longApproveText },
   });
   assert.equal(badSigRes.status, 400);
   assert.equal(badSigRes.json.ok, false);
@@ -2092,7 +2144,7 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
     method: "POST",
     headers,
     json: {
-      scope: "step3-flow-prep-v1",
+      gateId:"gate-step3-flow-prep", scope: "step3-flow-prep-v1",
       action: "approve",
       decisionText: longApproveText,
       note: "",
@@ -2148,7 +2200,7 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
   const okNoSigRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
     method: "POST",
     headers,
-    json: { scope: "step2-general-confirm", action: "approve", note: "" },
+    json: { gateId:"gate-general-nosig", scope: "step2-general-confirm", action: "approve", note: "" },
   });
   assert.equal(okNoSigRes.status, 200, JSON.stringify(okNoSigRes.json));
   assert.equal(okNoSigRes.json.receipt.ok, true);
@@ -2187,7 +2239,7 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
   const okDotRes = await httpRequest(`${baseUrl}/api/projects/demo-gflow-approve/gates/decide`, {
     method: "POST",
     headers,
-    json: { scope: "step3.0-flow", action: "approve", note: "" },
+    json: { gateId:"gate-step3-0-flow", scope: "step3.0-flow", action: "approve", note: "" },
   });
   assert.equal(okDotRes.status, 200, JSON.stringify(okDotRes.json));
   assert.equal(fs.existsSync(path.join(projDir, "reviews", "step3_0-flow-user.json")), true);
@@ -2212,7 +2264,7 @@ test("自定义长句 canonicalApproveText 落签分离、无 signature 普通�
   assert.equal(refreshedAfterDot.json.project.pendingGates.length, 0, "刷新后归一化已签门禁不得再次挂起");
 });
 
-function createProgrammableOrcaStub(binDir, stateFile) {
+function createProgrammableOrcaStub(binDir, stateFile, workspace) {
   const logFile = path.join(binDir, "orca-prog-calls.jsonl");
   const stubPath = path.join(binDir, "orca-prog.cjs");
   const script = `#!/usr/bin/env node
@@ -2227,7 +2279,13 @@ try {
   cfg = {};
 }
 
-if (args[0] === "agent" && args[1] === "installed") {
+if (args[0] === "bot" && args[1] === "list") {
+  console.log(JSON.stringify({ok:true,result:{bots:[{name:"项目经理",id:"manager",agent:"codex"}]}}));
+} else if (args[0] === "bot" && args[1] === "chats") {
+  console.log(JSON.stringify({ok:true,result:{bot:"项目经理",chats:[{id:cfg.chat.id,home:false,closed:false}]}}));
+} else if (args[0] === "bot" && args[1] === "item") {
+  console.log(JSON.stringify({ok:true,result:{botId:"manager",botName:"项目经理",items:[{number:21,chat:{id:cfg.chat.id,kind:"chat"}}]}}));
+} else if (args[0] === "agent" && args[1] === "installed") {
   console.log(JSON.stringify({ ok: true, result: { agents: [
     { id: "codex", name: "Codex", default: true },
     { id: "antigravity", name: "Antigravity", default: false }
@@ -2239,7 +2297,7 @@ if (args[0] === "agent" && args[1] === "installed") {
     : [{ id: "gemini-4-carbon", label: "Gemini Carbon", defaultEffort: "high", efforts: [{ value: "low" }, { value: "medium" }, { value: "high" }] }];
   console.log(JSON.stringify({ ok: true, result: { agent: ag, models } }));
 } else if (args[0] === "worktree" && args[1] === "ps") {
-  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+  console.log(JSON.stringify({ ok: true, result: { worktrees: ${JSON.stringify(workspace ? [{worktreeId:"registered",hostId:"local",path:workspace,agents:[]}] : [])} } }));
 } else if (args[0] === "agent" && args[1] === "read") {
   const sid = args[2];
   const reads = cfg.reads || {};
@@ -2261,11 +2319,11 @@ if (args[0] === "agent" && args[1] === "installed") {
   console.log(JSON.stringify({ ok: true, result: { requestId: "req-prog-" + count } }));
 } else if (args[0] === "agent" && args[1] === "launch") {
   if (cfg.failLaunch) {
-    console.log(JSON.stringify({ ok: false, error: "mock_launch_failed" }));
+    console.log(JSON.stringify({ ok: false, error: "delivery_refused" }));
     process.exit(1);
   }
-  const newSid = cfg.nextLaunchSessionId || "orca_session_id:99999999-8888-7777-6666-555555555555";
-  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: newSid, chatId: newSid.replace("orca_session_id:", ""), itemId: 777 } }));
+  const newSid = cfg.nextLaunchSessionId || "orca_session_id:" + require("node:crypto").randomUUID();
+  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: newSid, chatId: newSid.replace("orca_session_id:", ""), itemId: 777 + fs.statSync(${JSON.stringify(logFile)}).size } }));
 } else {
   console.log(JSON.stringify({ ok: false, error: "unknown_cmd" }));
   process.exit(1);
@@ -2395,7 +2453,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
     status: "running",
     currentStageLabel: "Step 3 · 样张生成中",
     tracks: { main: { status: "running", stage: "Step 3 · 样张生成中" } },
-    orca: { mode: "direct", sessionId: oldBusySid, chatId: oldBusySid.replace("orca_session_id:", ""), hostId: "codex" },
+    orca: { mode: "direct", itemId: 21, sessionId: oldBusySid, chatId: oldBusySid.replace("orca_session_id:", ""), hostId: "codex" },
     pendingGate: null,
   });
 
@@ -2417,6 +2475,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
 
   const stateFile = path.join(binDir, "stub-state.json");
   writeJson(stateFile, {
+    chat: { id:oldBusySid.split(":")[1] },
     appendOnSend: true,
     errorAfterSend: busyMsg,
     nextLaunchSessionId: newFailoverSid,
@@ -2446,7 +2505,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
     },
   });
 
-  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile);
+  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile, travelRoot);
   const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
   process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
 
@@ -2456,9 +2515,11 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
     port: 0,
     orcaBin: stubPath,
     runtimePollMs: 180,
+    managed: true,
     autoRetryDelayMs: 80,
     statePollMs: 0,
   });
+  app.db.upsertSession({slug:slugBusy,sessionId:oldBusySid,mode:"direct",hostId:"codex",itemId:21,projectPath:projBusyDir});
   const addr = await app.listen();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   const headers = { "x-workbench-csrf": app.csrfToken };
@@ -2524,6 +2585,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
   assert.equal(afterRetryDetail.json.project.sessionAlert, null, "手动唤醒后应立即清除当前告警横幅");
 
   // 3. 换模型启动失败时绝不破坏原会话绑定
+  const priorBinding = app.db.getSession(slugBusy);
   const failCfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   failCfg.failLaunch = true;
   writeJson(stateFile, failCfg);
@@ -2533,7 +2595,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
     json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
   });
   assert.equal(failSwitchRes.status, 502);
-  assert.equal(app.db.getSession(slugBusy), null, "启动失败时不得写入新会话映射");
+  assert.deepEqual(app.db.getSession(slugBusy), priorBinding, "启动失败时不得写入新会话映射");
   assert.equal(JSON.parse(fs.readFileSync(path.join(projBusyDir, ".workbench", "state.json"), "utf8")).orca.sessionId, oldBusySid);
 
   // 4. 一键换宿主/模型原地接力续跑成功
@@ -2555,6 +2617,7 @@ test("session recovery auto-retry two-strike stop, non-transient zero-retry, man
   const launchCalls = readCalls().filter((a) => a[0] === "agent" && a[1] === "launch");
   assert.equal(launchCalls.length, 2, "应有 1 次失败 launch 与 1 次成功 launch");
   const launchCall = launchCalls[launchCalls.length - 1];
+  assert.equal(launchCall[launchCall.indexOf("--worktree") + 1], "registered");
   assert.equal(launchCall[launchCall.indexOf("--agent") + 1], "antigravity");
   assert.equal(launchCall[launchCall.indexOf("--model") + 1], "gemini-4-carbon");
   assert.equal(launchCall[launchCall.indexOf("--effort") + 1], "high");
@@ -2767,7 +2830,7 @@ test("re-opened same-scope v2 pendingGate with new signature is not hidden by ol
   const approveV1 = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
     method: "POST",
     headers,
-    json: { action: "approve", scope: "flow-group", signature: sigV1, note: "把成年女儿改成四岁小女孩" },
+    json: { gateId:"demo-flow-group-v1", action: "approve", scope: "flow-group", signature: sigV1, note: "把成年女儿改成四岁小女孩" },
   });
   assert.equal(approveV1.status, 200, JSON.stringify(approveV1.json));
 
@@ -2812,7 +2875,7 @@ test("re-opened same-scope v2 pendingGate with new signature is not hidden by ol
   const approveV2 = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
     method: "POST",
     headers,
-    json: { action: "approve", scope: "flow-group", signature: sigV2 },
+    json: { gateId:"demo-flow-group-v2", action: "approve", scope: "flow-group", signature: sigV2 },
   });
   assert.equal(approveV2.status, 200, JSON.stringify(approveV2.json));
 
@@ -2908,7 +2971,7 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
 
   const stateFile = path.join(binDir, "stub-state.json");
   writeJson(stateFile, { reads: {} });
-  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile);
+  const { stubPath, logFile } = createProgrammableOrcaStub(binDir, stateFile, travelRoot);
   const prevRoots = process.env.WORKBENCH_DEFAULT_ROOTS;
   process.env.WORKBENCH_DEFAULT_ROOTS = JSON.stringify([{ path: travelRoot, kind: "travel", external: false }]);
 
@@ -2917,6 +2980,8 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
     host: "127.0.0.1",
     port: 0,
     orcaBin: stubPath,
+    // 此用例依次切换多个项目，每次模拟会话都先收齐本轮结束回执。
+    usageReader: () => ({ state: "completed", ended: Date.now() }),
     runtimePollMs: 0,
     statePollMs: 0,
   });
@@ -2965,7 +3030,7 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
   const unblockRes = await httpRequest(`${baseUrl}/api/projects/${slug}/gates/decide`, {
     method: "POST",
     headers,
-    json: { action: "unblock", scope: "unblock", note: "" },
+    json: { gateId:proj.pendingGates[0].gateId, action: "unblock", scope: "unblock", note: "" },
   });
   assert.equal(unblockRes.status, 200, JSON.stringify(unblockRes.json));
   assert.equal(unblockRes.json.sentToSession, true);
@@ -2988,16 +3053,18 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
   assert.match(sentCalls[0][3], /解除暂停 · 继续推进/);
 
   // 3. 接力与立项提示词必须包含严禁裸停硬约束
-  await httpRequest(`${baseUrl}/api/projects/${slug}/session/switch-model`, {
+  const firstSwitch = await httpRequest(`${baseUrl}/api/projects/${slug}/session/switch-model`, {
     method: "POST",
     headers,
     json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
   });
-  await httpRequest(`${baseUrl}/api/projects/launch`, {
+  assert.equal(firstSwitch.status,200,JSON.stringify(firstSwitch.json));
+  const nextLaunch = await httpRequest(`${baseUrl}/api/projects/launch`, {
     method: "POST",
     headers,
     json: { skill: "scenic-history-video", brief: "新片约束测试", slug: "guard-test-proj", mode: "pm", hostId: "antigravity" },
   });
+  assert.equal(nextLaunch.status,200,JSON.stringify(nextLaunch.json));
   const launches = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
     .map((l) => JSON.parse(l).args)
     .filter((a) => a[0] === "agent" && a[1] === "launch");
@@ -3071,9 +3138,10 @@ test("disk bare blocked auto-surfaces unblock card, maps step3_samples, unblocks
     headers,
     json: { hostId: "antigravity", modelId: "gemini-4-carbon", effort: "high" },
   });
-  assert.equal(bizSwitchRes.status, 200, JSON.stringify(bizSwitchRes.json));
+  assert.equal(bizSwitchRes.status, 409, JSON.stringify(bizSwitchRes.json));
   const bizStateAfter = JSON.parse(fs.readFileSync(path.join(bizGateDir, ".workbench", "state.json"), "utf8"));
-  assert.equal(bizStateAfter.status, "running");
+  assert.equal(bizStateAfter.status, "needs_user");
+  assert.equal(bizStateAfter.orca.sessionId,"orca_session_id:cccc3333-4444-5555-6666-777788889999");
   assert.deepEqual(bizStateAfter.pendingGate, bizGate);
 });
 
@@ -3645,7 +3713,7 @@ test("item 382：附件上传、画布抓帧元数据、/api/media 安全放行�
       const forgedGate = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
         method: "POST",
         headers,
-        json: { scope: "C02", action: "reject", note: "测试", attachments: [{ relPath: forgedRel }] },
+        json: { gateId:"gate-bell-demo-C02", scope: "C02", action: "reject", note: "测试", attachments: [{ relPath: forgedRel }] },
       });
       assert.equal(forgedGate.status, 400, `伪造路径 ${forgedRel} 应返回 400`);
       assert.equal(forgedGate.json.error, "attachment_path_forbidden");
@@ -3655,7 +3723,7 @@ test("item 382：附件上传、画布抓帧元数据、/api/media 安全放行�
     const emptyRej = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
       method: "POST",
       headers,
-      json: { scope: "C02", action: "reject", note: "  ", attachments: [] },
+      json: { gateId:"gate-bell-demo-C02", scope: "C02", action: "reject", note: "  ", attachments: [] },
     });
     assert.equal(emptyRej.status, 400);
     assert.equal(emptyRej.json.error, "reject_note_required");
@@ -3698,10 +3766,13 @@ test("item 382：附件上传、画布抓帧元数据、/api/media 安全放行�
     assert.match(approveMsg, /参考图_屋脊\.png/);
 
     // 9. reject 仅附带画布帧不填文字也可发出
+    const reviewState = path.join(projDir, ".workbench", "state.json");
+    writeJson(reviewState, { ...JSON.parse(fs.readFileSync(reviewState)),
+      pendingGate:{ gateId:"gate-bell-demo-C02", kind:"engine_approval", scope:"C02", signature:"c".repeat(64) } });
     const rejWithFrame = await httpRequest(`${baseUrl}/api/projects/bell-demo/gates/decide`, {
       method: "POST",
       headers,
-      json: { scope: "C02", action: "reject", note: "", attachments: [frameAtt] },
+      json: { gateId:"gate-bell-demo-C02", scope: "C02", action: "reject", note: "", signature:"c".repeat(64), attachments: [frameAtt] },
     });
     assert.equal(rejWithFrame.status, 200);
     const rejSend = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).args)

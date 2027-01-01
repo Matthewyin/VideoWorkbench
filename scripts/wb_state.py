@@ -309,6 +309,16 @@ def cmd_patch(args):
         state = load_state(state_path)
         if state is None:
             raise ValueError("尚未初始化 .workbench/state.json，请先运行 init")
+        if args.expect_gate is not None and state.get("pendingGate") != json.loads(args.expect_gate):
+            raise ValueError("门禁已变更，保留新门禁")
+        if args.expect_session:
+            orca = state.get("orca", {})
+            sessions = [orca.get(k) for k in ("sessionId", "pmSessionId") if orca.get(k)]
+            chats = [orca.get(k) for k in ("chatId", "pmChatId") if orca.get(k)]
+            if not sessions or any(s != args.expect_session for s in sessions) or any(
+                str(c).split(":")[-1] != args.expect_session.split(":")[-1] for c in chats
+            ):
+                raise ValueError("主控绑定已变更，保留新绑定")
         updated = deep_merge(state, patch)
         tracks = updated.get("tracks")
         main_track = tracks.get("main") if isinstance(tracks, dict) else None
@@ -420,6 +430,8 @@ def build_parser():
     p_patch = sub.add_parser("patch", help="深合并更新旁路状态")
     p_patch.add_argument("--project", required=True)
     p_patch.add_argument("--json", required=True)
+    p_patch.add_argument("--expect-gate", help="仅在原门禁未变化时写入")
+    p_patch.add_argument("--expect-session", help="仅在原主控未变化时写入")
     p_patch.set_defaults(func=cmd_patch)
 
     p_agent = sub.add_parser("record-agent", help="按 stage+role upsert 代理记录")

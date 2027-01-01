@@ -21,6 +21,7 @@ import {
   isOpenLocalPath,
   showToast,
 } from './api.mjs';
+import { renderUsage, bindUsage } from './usage.mjs';
 import { renderInspector, normalizeLens } from './inspector.mjs';
 import {
   bindAttachmentComposer,
@@ -94,6 +95,9 @@ function getSwitchState(project, uiState) {
 }
 
 function renderSwitchModelForm(prefix, project, uiState, submitLabel = '用新模型接力续跑本片') {
+  if (project.usage?.switchBlocked || project.pendingGates?.some(g=>g.kind !== 'blocked_resolution')) {
+    return '<p class="wb-subtext">当前等待审批，已暂停换模续跑。请先处理门禁。</p>';
+  }
   const st = getSwitchState(project, uiState);
   const hostOpts = st.hosts.map((h) => (
     `<option value="${escapeHtml(h.id)}" ${h.id === st.hostId ? 'selected' : ''}>${escapeHtml(h.name || h.id)}</option>`
@@ -223,11 +227,11 @@ function renderSessionAlertPanel(project, uiState) {
     : '主控会话异常中断';
   const autoRetryEnabled = uiState?.bootstrap?.recoverySettings?.autoRetryBusy !== false;
   const retryPrompt = retryPromptDrafts.has(project.slug) ? retryPromptDrafts.get(project.slug) : '继续';
-  const statusNote = isRetrying
+  const statusNote = project.usage?.disabledReason || (isRetrying
     ? '系统将在短暂停顿后自动发送「继续」；若连续两轮无进展将立即停止并等待你决定。'
     : (alert.isTransient
       ? '已触发两轮自动重试止损，未再盲发。可再次手动唤醒，或立即跨模型接力续跑。'
-      : '当前报错不属于临时繁忙，已跳过自动重试。请排查登录/额度或直接换模型接力。');
+      : '当前报错不属于临时繁忙，已跳过自动重试。请排查登录/额度或直接换模型接力。'));
 
   return `
     <section class="wb-alert-card ${isRetrying ? 'is-retrying' : ''}" id="wbSessionAlertCard" aria-live="polite">
@@ -239,7 +243,7 @@ function renderSessionAlertPanel(project, uiState) {
       <p class="wb-subtext" style="margin-top:6px;">${escapeHtml(statusNote)}</p>
       <div class="wb-alert-toggle">
         <label class="wb-switch-label">
-          <input type="checkbox" id="autoRetryBusyToggle" ${autoRetryEnabled ? 'checked' : ''}>
+          <input type="checkbox" id="autoRetryBusyToggle" ${project.usage?.disabledReason ? 'disabled' : ''} ${autoRetryEnabled ? 'checked' : ''}>
           <span>遇到服务繁忙自动退避重试（最多 2 次）</span>
         </label>
       </div>
@@ -861,6 +865,7 @@ function renderGatePanel(project, gate, draft = null, isLoopback = false) {
         ${renderAttachmentToolbarHtml({ slug: project.slug, composerId: gateComposerId, items: gateAttItems, showCapture: true })}
       </div>
       <button type="button" class="wb-btn-primary" id="gateApproveBtn">${escapeHtml(approveBtnLabel)}</button>
+      ${rejectBtnRow ? `<label class="wb-subtext">返修问题号（同一问题沿用）<input id="wbIssue" class="wb-input" value="${escapeHtml(draft?.issueId || gate.scope)}" maxlength="100"></label>` : ''}
       ${rejectBtnRow}
       <div class="wb-feedback wb-hidden" id="gateFeedback"></div>
     </div>
@@ -1575,7 +1580,8 @@ export function renderCockpit(container, project, uiState, callbacks) {
   const colorDotHtml = isValidHexColor(bgColorRaw)
     ? `<span class="wb-color-dot" style="background:${escapeHtml(bgColorRaw)};"></span>`
     : '';
-  const sessionText = project?.orca?.sessionId ? `会话 ${String(project.orca.sessionId).slice(-8)}` : '未绑定会话';
+  const registered=project?.usage?.registry?.rows?.findLast(r=>r.role==="项目经理" && r.status!=="observed" && r.short);
+  const sessionText = registered ? "原生主控 "+registered.short : project?.orca?.sessionId ? `会话 ${String(project.orca.sessionId).slice(-8)}` : '未绑定会话';
 
   const profileSwitch = project.profiles?.['16x9'] && project.profiles?.['9x16']
     ? `
@@ -1669,6 +1675,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
     <aside class="wb-pane-right" aria-label="门禁拍板与运行透视">
       ${renderSessionAlertPanel(project, uiState)}
       ${renderGatePanel(project, activeGate, activeDraft, Boolean(uiState.isLoopback))}
+      ${renderUsage(project.usage, sameProjectRender ? container : null)}
       ${renderAgentsBlock(project, Boolean(uiState.isLoopback), {
         activeStep,
         activeStepCode: activeStepDisp?.code || '',
@@ -1677,10 +1684,11 @@ export function renderCockpit(container, project, uiState, callbacks) {
       })}
       ${renderRemoteBlock(project)}
       ${renderBudgetBlock(project)}
-      ${renderMessagesBlock(project, uiState)}
+      ${uiState.isLoopback || !project.usage ? renderMessagesBlock(project, uiState) : ''}
     </aside>
   `;
 
+  bindUsage(container.querySelector('#wbUsage'), project.slug, callbacks.onRefresh);
   if (prevLeftScroll > 0) {
     const el = container.querySelector('.wb-left-scroll');
     if (el) el.scrollTop = prevLeftScroll;
@@ -1820,14 +1828,16 @@ export function renderCockpit(container, project, uiState, callbacks) {
     : activeGate?.kind === 'route_selection'
       ? 'wbGateRoute'
       : '';
+  const issue = container.querySelector('#wbIssue');
   const saveGateDraft = () => {
     if (!draftKey) return;
     const picked = radioNameForGate
       ? (container.querySelector(`input[name="${radioNameForGate}"]:checked`)?.value ?? null)
       : null;
-    gateDrafts.set(draftKey, { note: noteInput?.value ?? '', choice: picked });
+    gateDrafts.set(draftKey, { note: noteInput?.value ?? '', issueId: issue?.value, choice: picked });
   };
 
+  issue?.addEventListener('input', saveGateDraft);
   if (activeGate && radioNameForGate) {
     container.querySelectorAll(`input[name="${radioNameForGate}"]`).forEach((radio) => {
       radio.addEventListener('change', () => {
@@ -1944,6 +1954,7 @@ export function renderCockpit(container, project, uiState, callbacks) {
       const note = noteInput?.value?.trim() || '';
       const gateAttItems = getDraftAttachments(project.slug, gateComposerId);
       const payload = {
+        version: activeGate.version, reviewId: activeGate.reviewId, issueId: issue?.value.trim() || activeGate.scope,
         gateId: activeGate.gateId,
         scope: activeGate.scope,
         note,
@@ -2016,9 +2027,11 @@ export function renderCockpit(container, project, uiState, callbacks) {
       rejectBtn.disabled = true;
       try {
         await apiDecideGate(project.slug, {
-          gateId: activeGate.gateId,
+          version: activeGate.version, reviewId: activeGate.reviewId, issueId: issue?.value.trim() || activeGate.scope,
+        gateId: activeGate.gateId,
           scope: activeGate.scope,
           action: 'reject',
+          signature: activeGate.signature || null,
           note,
           ...(gateAttItems.length > 0 ? { attachments: toAttachmentPayload(gateAttItems) } : {}),
         });

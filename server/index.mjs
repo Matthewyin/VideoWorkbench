@@ -7,6 +7,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { matrixDefaults } from "../web/matrix.mjs";
+import { createUsageReader } from "./usage.mjs";
+import { readState } from "./handoff.mjs";
+import { createRooms } from "./rooms.mjs";
+import { createDispatch } from "./dispatch.mjs";
 import { openWorkbenchDb } from "./db.mjs";
 import {
   DOC_ALLOWED_EXT_RE,
@@ -28,7 +32,7 @@ import {
 import { createOrcaBridge, PENDING_GATE_GUARD_LINE, triggerPrefixForAgent } from "./orca-bridge.mjs";
 import { renderQrSvg } from "./qr-svg.mjs";
 import { createRemoteProbe } from "./remote-probe.mjs";
-import { COLLECTIONS, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects, sortSummaries } from "./scanner.mjs";
+import { COLLECTIONS, directWorktreeForRoot, getConfiguredRoots, isExternalVolumeMounted, scanAllProjects, sortSummaries } from "./scanner.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -264,8 +268,78 @@ function summarizeAttachmentsForEvent(resolvedAttachments = []) {
   }));
 }
 
+function publicProject(project) {
+  const select = (obj, keys) => Object.fromEntries(keys.filter(k => obj?.[k] !== undefined).map(k => [k, obj[k]]));
+  const safe = (obj, keys) => select(obj, keys.filter(k => ["number","string","boolean"].includes(typeof obj?.[k]) &&
+    !/orca_session_id:|msg_[a-z0-9]+/i.test(obj[k])));
+  const rows = (list,keys) => Array.isArray(list) ? list.map(row=>safe(row,keys)) : [];
+  const copy = safe(project, ["slug","title","skill","generation","readOnlyLegacy","cachedOffline","status","isBlockedPause",
+    "currentStageLabel","pendingGatesCount","updatedAt","hasSessionAlert","sessionAlertState","hasIdleStall"]);
+  copy.colors=safe(project.colors,["background","subtitle","outline"]);
+  copy.canvas=safe(project.canvas,["width","height","fps"]);
+  copy.paths=safe(project.paths,["main","archival","minitool"]);
+  copy.tracksSummary=(project.tracksSummary || []).map(t=>({...safe(t,["id","label","status","detail"]),versions:t.versions}));
+  // 画幅清单、签批原件和设计令牌均可能包含制片过程的内部字段。
+  function displayTokens(tokens) {
+    const zones={};
+    for (const k of ["bottomClear","header","leftTag","subject","subtitle","topClear","watermark","youtubeBadge"]) {
+      const value=tokens?.safe?.[k];
+      if (Array.isArray(value) && value.every(Number.isFinite)) zones[k]=value;
+      else if (value && typeof value==="object") zones[k]=safe(value,["x","y","left","top","right","bottom","x0","y0","x1","y1","w","h","width","height"]);
+    }
+    const bounds=tokens?.subtitle?.xBounds;
+    return {canvas:safe(tokens?.canvas,["width","height","fps"]),safe:zones,
+      subtitle:{xBounds:Array.isArray(bounds)&&bounds.every(Number.isFinite)?bounds:undefined}};
+  }
+  if (project.profiles) {
+    copy.designTokens=displayTokens(project.designTokens);
+    copy.profiles={};
+    for (const k of ["9x16","16x9"]) {
+      const profile=project.profiles[k];
+      if (profile) copy.profiles[k]={exists:Boolean(profile.exists),canvas:safe(profile.canvas,["width","height","fps"]),designTokens:displayTokens(profile.designTokens)};
+    }
+  }
+  if (project.steps) copy.steps=project.steps.map(step=>{
+    const evidence={};
+    for (const role of ["user","independent"]) {
+      const review=step.reviewEvidence?.[role];
+      if (review) evidence[role]=safe(review,["scope","decision","role"]);
+    }
+    return {...safe(step,["id","group","label","status","gateScope","defaultLens"]),reviewEvidence:Object.keys(evidence).length?evidence:null,
+      details:{chunks:rows(step.details?.chunks,["id","state","signature"])}};
+  });
+  Object.assign(copy,select(project,["chunkRanges","shots","ttsCompliance","cabinets"]));
+  if (project.pendingGates) copy.pendingGates=project.pendingGates.map(g=>({
+    ...safe(g,["gateId","scope","title","kind","version","reviewId","description","canonicalApproveText","signature","autoSynthesized","qrImageUrl","taskSpaceName"]),
+    artifacts:rows(g.artifacts,["relPath","path","label","url"]),
+    candidateModels:rows(g.candidateModels,["agent","model","providerFamily","effort","costHint"]),
+    routeOptions:rows(g.routeOptions,["id","value","title","label","summary","description"]),
+  }));
+  const orca = project.orca;
+  copy.orca = orca && { mode: orca.mode, liveState: orca.liveState, sessionId: orca.sessionId?.slice(-8) };
+  if (project.lastRejectedGate) copy.lastRejectedGate = { ...safe(project.lastRejectedGate, ["scope","rejectedAt"]), note: "请在本机查看返修意见" };
+  if (project.agents) {
+    copy.messages = [];
+    copy.handoff = [];
+    copy.decisions = [];
+    copy.agents = project.agents.map(a => safe(a, ["role","stage","label","agent","model","effort","providerFamily","status","verdict","updatedAt"]));
+    copy.remote = { ...safe(project.remote, ["host","activeStage","framesDone","totalFrames","lastProbedAt"]),
+      services:safe(project.remote?.services,["tts8000","asr8001"]),processes:[],logTail:[] };
+    copy.budgets = { paidCalls:[], twoStrikeAlerts:[] };
+    for (const [k,b] of Object.entries(project.budgets || {})) {
+      if (Number.isFinite(b?.limit) || b?.limit === null) copy.budgets[k] = safe(b,["limit","used","reserved"]);
+    }
+    if (project.sessionAlert) copy.sessionAlert = { ...safe(project.sessionAlert,["state","agent","isTransient","consecutiveFailures","maxAttempts","attempt","nextRetryAt"]), errorText:"会话异常，请在本机查看" };
+    if (project.idleStall) copy.idleStall = safe(project.idleStall, ["state","stage","detectedAt"]);
+  }
+  return copy;
+}
+
 function sendJson(res, status, obj, extraHeaders = {}) {
-  const body = JSON.stringify(obj);
+  const req = res.req;
+  const privateFields = req?.method === "POST" && req.url.startsWith("/api/projects/") && !isDirectLoopbackRequest(req);
+  const body = JSON.stringify(obj, privateFields ? (k,v) =>
+    ["sessionId","chatId","requestId","receiptId","reference","ref","receipt","raw"].includes(k) ? undefined : v : undefined);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
@@ -533,6 +607,10 @@ export function createWorkbenchServer({
   runtimePollMs = 8000,
   autoRetryDelayMs = 12000,
   idleStallGraceMs = 15000,
+  usageReader = createUsageReader(),
+  roomClock, roomRun,
+  managed = false,
+  mailFile,
 } = {}) {
   if (!isValidListenHost(host)) {
     throw new Error(`Refusing to bind invalid host "${host}". Only loopback, 0.0.0.0, ::, or a local network interface address is allowed.`);
@@ -541,7 +619,7 @@ export function createWorkbenchServer({
   const lanEnabled = !isLoopbackHost(host) || Boolean(allowLan);
   const lanAuth = createLanAuthManager({ dataDir });
   const db = openWorkbenchDb(dataDir);
-  const orcaBridge = createOrcaBridge({ orcaBin });
+  const orcaBridge = createOrcaBridge({ orcaBin, mailFile });
   const gateSigner = createGateSigner({ repoRoot });
   const remoteProbe = createRemoteProbe();
   const csrfToken = loadOrCreateCsrfToken(dataDir);
@@ -562,11 +640,20 @@ export function createWorkbenchServer({
   const sessionIdleMap = new Map();
   const lastSessionMessageAtMap = new Map();
   const retryTimers = new Map();
+  const rooms=createRooms({db,orcaBin,mailFile,now:roomClock,run:roomRun,usage:usageReader,
+    projects:()=>[...(lastScan?.detailsBySlug.values()||[])],changed:()=>scheduleRefreshBroadcast("rooms")});
+  const dispatch = createDispatch({
+    rooms,
+    db, managed, bridge: orcaBridge, signer: gateSigner, usage: usageReader,
+    projects: () => [...(lastScan?.detailsBySlug.values() || [])],
+    changed: () => scheduleRefreshBroadcast("dispatch"),
+  });
 
   function getRecoverySettings() {
     const saved = db.getKv("recovery_settings", null);
     return {
-      autoRetryBusy: saved && typeof saved.autoRetryBusy === "boolean" ? saved.autoRetryBusy : true,
+      autoRetryBusy: managed && saved?.autoRetryBusy !== false,
+      available: managed,
       maxAutoRetries: 2,
     };
   }
@@ -869,7 +956,7 @@ export function createWorkbenchServer({
           return;
         }
 
-        const sendRes = await orcaBridge.sendMessage(sessionId, "继续");
+        const sendRes = await dispatch.manager(latestProj, { kind: "auto", text: "继续", attempt });
         if (closed) return;
         if (fs.existsSync(path.join(latestProj.paths.main, ".workbench", "state.json"))) {
           await gateSigner.recordEvent(latestProj.paths.main, "session_auto_retry", {
@@ -910,7 +997,7 @@ export function createWorkbenchServer({
           !p.cachedOffline &&
           p.pendingGates.length === 0 &&
           p.status === "running" &&
-          Boolean(p.orca?.sessionId)
+          Boolean(p.orca?.sessionId) && dispatch.canInspect(p)
         ))
         .slice(0, 3);
       const candidateSlugs = new Set(candidates.map((p) => p.slug));
@@ -1072,6 +1159,10 @@ export function createWorkbenchServer({
       if (closed) return;
       const scanned = refreshScan({ force: false });
       // 即使没有打开网页，也持续检测本地活跃主控会话健康状态以自动救活临时繁忙
+      await rooms.tick().catch(()=>{});
+      if(closed)return;
+      await dispatch.drain();
+      if (closed) return;
       await inspectActiveSessionsHealth(scanned);
       if (closed || sseClients.size === 0) return;
 
@@ -1387,6 +1478,7 @@ export function createWorkbenchServer({
           isLoopback: isDirectLoopbackRequest(req),
           lanEnabled,
           lanReachable: !isLoopbackHost(host),
+          pendingStarts: isDirectLoopbackRequest(req) ? dispatch.pendingStarts() : [],
           recoverySettings: getRecoverySettings(),
           counts,
         });
@@ -1399,6 +1491,7 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 400, "-", "invalid_recovery_settings");
           return sendJson(res, 400, { ok: false, error: "invalid_recovery_settings" });
         }
+        if (body.autoRetryBusy && !managed) return sendJson(res, 409, { ok: false, error: "自动恢复尚未核实，保持关闭" });
         const next = { autoRetryBusy: body.autoRetryBusy, maxAutoRetries: 2 };
         db.setKv("recovery_settings", next);
         emitProjectUpdatedNow("recovery_settings_updated");
@@ -1418,8 +1511,45 @@ export function createWorkbenchServer({
         return sendJson(res, 200, {
           ok: true,
           externalVolumeMounted: scanned.externalVolumeMounted,
-          projects: scanned.projects,
+          projects: isDirectLoopbackRequest(req) ? scanned.projects : scanned.projects.map(publicProject),
         });
+      }
+
+      if (req.method === "POST" && pathname === "/api/projects/launch/confirm") {
+        if (!isDirectLoopbackRequest(req)) return sendJson(res,403,{ok:false,error:"loopback_only"});
+        refreshScan({force:true});
+        return sendJson(res,200,await dispatch.confirmStart(await readJsonBody(req)));
+      }
+
+      // 本机专员续派和原路回执共用既有的来源、登录与 CSRF 校验。
+      const work = /^\/api\/projects\/([^/]+)\/work\/(dispatch|event|usage|handoff|finish)$/.exec(pathname);
+      if (work && req.method === (work[2] === "usage" ? "GET" : "POST")) {
+        const local = isDirectLoopbackRequest(req);
+        if (!local && req.method === "POST") return sendJson(res, 403, { ok: false, error: "loopback_only" });
+        const p = refreshScan({ force: req.method === "POST" }).detailsBySlug.get(work[1]);
+        if (!p) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (req.method === "GET") return sendJson(res, 200, { ok: true, usage: dispatch.overview(p, local) });
+        if (p.readOnlyLegacy || p.cachedOffline) return sendJson(res, 409, { ok: false, error: "项目只读或离线" });
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { ok: false, error: "无效事件" });
+        if (work[2]==="finish") {
+          const result=await rooms.accept(p,body);
+          await rooms.tick();
+          scheduleRefreshBroadcast("rooms");
+          return sendJson(res,200,result);
+        }
+        if (work[2]==="handoff") {
+          const {hostId,modelId,effort,mode}=p.orca;
+          const sent=await dispatch.manager(p,{kind:"handoff",body,response:res,launch:{
+            mode,hostId,modelId,effort,
+          }});
+          return sendJson(res,sent.ok?200:502,{ok:sent.ok,error:sent.error,status:sent.ok?"done":"unknown"});
+        }
+        const result = work[2] === "dispatch" ? await dispatch.specialist(p, body)
+          : body.action === "confirmed" ? await dispatch.confirm(p, body) : dispatch.event(p, body);
+        scheduleRefreshBroadcast("dispatch");
+        if (work[2] === "event") await dispatch.drain();
+        return sendJson(res, 200, result);
       }
 
       // 4. GET /api/projects/:slug/messages
@@ -1429,8 +1559,10 @@ export function createWorkbenchServer({
         const scanned = refreshScan({ force: false });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
+        if (!isDirectLoopbackRequest(req)) return sendJson(res, 403, { ok: false, error: "loopback_only" });
+        if (dispatch.overview(proj, false).conflict) return sendJson(res, 409, { ok: false, error: "会话归属冲突" });
         const limit = Math.min(100, Math.max(1, Number(reqUrl.searchParams.get("limit") || 20)));
-        const targetId = proj.orca?.chatId || proj.orca?.sessionId;
+        const targetId = proj.orca?.sessionId || proj.orca?.chatId;
         const msgRes = await orcaBridge.readMessages(targetId, limit);
         return sendJson(res, 200, msgRes);
       }
@@ -1442,9 +1574,10 @@ export function createWorkbenchServer({
         const scanned = refreshScan({ force: reqUrl.searchParams.get("refresh") === "1" });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) return sendJson(res, 404, { ok: false, error: "project_not_found" });
-        const copy = { ...proj };
-        const chatTarget = proj.orca?.chatId || proj.orca?.sessionId;
-        if (chatTarget && reqUrl.searchParams.get("withMessages") === "1") {
+        const local = isDirectLoopbackRequest(req);
+        const copy = { ...(local ? proj : publicProject(proj)), usage: dispatch.overview(proj, local) };
+        const chatTarget = proj.orca?.sessionId || proj.orca?.chatId;
+        if (local && !copy.usage.conflict && chatTarget && reqUrl.searchParams.get("withMessages") === "1") {
           const msgRes = await orcaBridge.readMessages(chatTarget, 20);
           copy.messages = msgRes.messages || [];
         }
@@ -1481,7 +1614,7 @@ export function createWorkbenchServer({
 
         let projectPath;
         let collectionDir;
-        let targetKind;
+        let launchRoot;
         if (supplementSlug && supplementKind === "minitool") {
           const mtRoot = scanned.roots.find((r) => r.kind === "minitool" && r.mounted);
           const hall = Object.keys(COLLECTIONS).find((name) => COLLECTIONS[name][1] === skill);
@@ -1493,6 +1626,7 @@ export function createWorkbenchServer({
             logServerError(req, pathname, 400, slug, "no_minitool_root");
             return sendJson(res, 400, { ok: false, error: "no_minitool_root" });
           }
+          launchRoot = mtRoot;
           collectionDir = path.join(mtRoot.realPath, hall);
           projectPath = path.join(collectionDir, "exhibits", supplementSlug);
           if (!fs.existsSync(path.join(collectionDir, "collection.json")) ||
@@ -1501,12 +1635,14 @@ export function createWorkbenchServer({
             return sendJson(res, 400, { ok: false, error: "invalid_collection" });
           }
         } else {
-          targetKind = skill === "scenic-history-video" ? "travel" : "video";
-          const root = scanned.roots.find((r) => r.kind === targetKind && r.mounted) || scanned.roots.find((r) => r.mounted);
+          const targetKind = skill === "scenic-history-video" ? "travel" : "video";
+          const root = scanned.roots.find((r) => r.kind === targetKind && r.mounted) ||
+            (mode !== "direct" && scanned.roots.find((r) => r.mounted));
           if (!root) {
             logServerError(req, pathname, 400, slug, "no_mounted_root");
             return sendJson(res, 400, { ok: false, error: "no_mounted_root" });
           }
+          launchRoot = root;
           const projSub = path.join(root.realPath, "projects");
           projectPath = fs.existsSync(projSub) ? path.join(projSub, slug) : path.join(root.realPath, slug);
         }
@@ -1529,57 +1665,40 @@ export function createWorkbenchServer({
             message: `项目 "${slug}" 已存在，请直接在片库打开或在高级参数中更换项目短名`,
           });
         }
+        // 新片没有旧会话可供追溯，必须在生成提示词和登记投递之前核实工作区。
+        let verifiedWorktree;
+        if (mode === "direct") {
+          const mapped = directWorktreeForRoot(launchRoot);
+          if (mapped !== null) {
+            verifiedWorktree = await orcaBridge.handoffWorkspace(
+              collectionDir || path.dirname(projectPath), null, mapped, launchRoot.realPath);
+          }
+          if (!verifiedWorktree || fs.lstatSync(projectPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            return sendJson(res, 409, { ok: false, error: "无法核实新片直跑工作区，请检查本机登记和项目目录，未启动会话" });
+          }
+        }
         // 展品只能通过注册工具写入，单补工作状态与待审源文件留在工作台。
         const stateDir = collectionDir ? path.resolve(dataDir, "supplements", path.basename(collectionDir), supplementSlug) : projectPath;
         const prompt = buildLaunchPrompt({ skill, brief, slug, projectPath, stateDir, repoRoot, hostId, options });
 
+        const init={stateDir,projectPath,slug,skill,title:brief.slice(0,32),options:supplementSlug?undefined:options};
         // 先启动 Orca 会话，确认成功后再落盘创建目录，避免启动失败残留空壳目录
-        const launchRes = await orcaBridge.launchSession({
-          mode,
-          worktreePath: collectionDir || path.dirname(projectPath),
-          targetKind,
+        const launchRes = await dispatch.manager({ slug, paths: { main: stateDir } }, { kind: "launch", body, response: res, launch: {
+          mode,init,
+          verifiedWorktree,
           hostId,
           modelId,
           effort,
           prompt,
-        });
+        } });
         if (!launchRes.ok) {
           const errMsg = launchRes.error || "orca_launch_failed";
           logServerError(req, pathname, 502, slug, errMsg);
           return sendJson(res, 502, { ok: false, error: errMsg });
         }
 
-        fs.mkdirSync(stateDir, { recursive: true });
-
-        // 初始化旁路 .workbench/state.json（不污染旧片主目录）
-        const initialized = await gateSigner.initState({
-          options: supplementSlug ? undefined : options,
-          projectDir: stateDir,
-          slug,
-          skill,
-          title: brief.slice(0, 32),
-          mode,
-          sessionId: launchRes.sessionId,
-          chatId: launchRes.chatId,
-          itemId: launchRes.itemId,
-        });
-
-        if (!initialized.ok) {
-          logServerError(req, pathname, 500, slug, "state_init_failed");
-          return sendJson(res, 500, { ok: false, error: "state_init_failed", sessionId: launchRes.sessionId });
-        }
-        db.upsertSession({
-          slug,
-          mode,
-          sessionId: launchRes.sessionId,
-          chatId: launchRes.chatId,
-          itemId: launchRes.itemId,
-          hostId,
-          modelId: modelId || null,
-          effort: effort || null,
-          projectPath,
-          skill,
-        });
+        await dispatch.initProject(init,{mode,hostId,modelId,effort,sessionId:launchRes.sessionId,
+          chatId:launchRes.chatId,itemId:launchRes.itemId});
 
         scheduleRefreshBroadcast("project_launched");
         return sendJson(res, 200, {
@@ -1723,7 +1842,7 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 400, slug, "missing_scope_or_action");
           return sendJson(res, 400, { ok: false, error: "missing_scope_or_action" });
         }
-        const scanned = refreshScan({ force: false });
+        const scanned = refreshScan({ force: true });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) {
           logServerError(req, pathname, 404, slug, "project_not_found");
@@ -1737,6 +1856,36 @@ export function createWorkbenchServer({
         }
 
         const projectDir = proj.paths.main;
+        const original = readState(proj);
+        const gate = original?.pendingGate || null;
+        const current = proj.pendingGates.find(g => g.scope === scope);
+        const expected = {
+          provider_selection: "select_option", route_selection: "select_option",
+          browser_handoff: "resume_handoff", blocked_resolution: "unblock",
+          engine_approval: "approve", general_confirm: "approve", external_qr: "approve",
+        }[current?.kind];
+        if (proj.cachedOffline || !original || !current || !expected || (action !== expected && (action !== "reject" || expected === "unblock")) ||
+            body.gateId !== current.gateId || (current.signature && signature !== current.signature) ||
+            (current.version != null && body.version !== current.version) ||
+            (current.reviewId != null && body.reviewId !== current.reviewId) ||
+            (signature && !current.signature) || inputsJson != null ||
+            (body.customMode != null && typeof body.customMode !== "boolean")) {
+          return sendJson(res, 400, { ok: false, error: "请按当前门禁的操作、批次和签名重新核对" });
+        }
+        if (action === "select_option" && !body.customMode && selectedOption !== "__custom__") {
+          const valid = current.kind === "provider_selection"
+            ? (isDirectLoopbackRequest(req) ? current : publicProject(proj).pendingGates.find(g=>g.scope===scope))
+                .candidateModels.some(m => JSON.stringify(m) === JSON.stringify(selectedModel)) && !selectedOption
+            : current.routeOptions.some((opt,i) => String(opt.id || opt.value || i) === selectedOption) && !selectedModel;
+          if (!valid) return sendJson(res, 400, { ok: false, error: "选项与当前门禁不符" });
+        }
+        async function patchDecision(patch, sent) {
+          if (sent?.binding) return dispatch.bindApproval(proj, sent.binding, gate, patch);
+          if (["needs_user","waiting_approval"].includes(original.status)) patch.status = "running";
+          if (["needs_user","waiting_approval"].includes(original.tracks?.main?.status)) patch.tracks = { main: { status: "running" } };
+          const patched = await gateSigner.patchState(projectDir, patch, { gate, session: original.orca?.pmSessionId || original.orca?.sessionId });
+          if (!patched.ok) throw Object.assign(Error("门禁落盘冲突，请核对原回执，勿重发"), { dispatchStatus: 409 });
+        }
         const sessionId = proj.orca?.sessionId || null;
         const attRes = resolveProjectAttachments(projectDir, rawAttachments);
         if (!attRes.ok) {
@@ -1747,7 +1896,7 @@ export function createWorkbenchServer({
         const attachmentBlock = formatAttachmentPromptBlock(resolvedAttachments);
         const eventAttachments = resolvedAttachments.length > 0 ? summarizeAttachmentsForEvent(resolvedAttachments) : null;
 
-        if (action === "unblock" || (scope === "unblock" && (action === "resume_handoff" || action === "approve"))) {
+        if (action === "unblock") {
           const cleanNote = String(note || "").trim();
           const msgBase = cleanNote
             ? `【解除暂停 · 下一步指令】${cleanNote}`
@@ -1755,7 +1904,7 @@ export function createWorkbenchServer({
           const msg = `${msgBase}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
-            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+            sendRes = await dispatch.manager(proj, { kind: action, body, response: res, text: msg });
             if (!sendRes.ok) {
               const errMsg = sendRes.error || "orca_send_failed";
               logServerError(req, pathname, 502, slug, errMsg);
@@ -1769,12 +1918,12 @@ export function createWorkbenchServer({
             note: eventAttachments ? `unblocked (含 ${eventAttachments.length} 个附件)` : "unblocked",
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.patchState(projectDir, {
+            await patchDecision({
               status: "running",
               pendingGate: null,
               lastRejectedGate: null,
               tracks: { main: { status: "running" } },
-            });
+            }, sendRes);
             await gateSigner.recordEvent(projectDir, "gate_unblocked", {
               note: cleanNote || null,
               sessionMessage: msg,
@@ -1800,7 +1949,7 @@ export function createWorkbenchServer({
             : (displayPhrase !== enginePhrase ? displayPhrase : "");
 
           const effectiveSignature = signature || matchedGate?.signature || null;
-          let effectiveInputsJson = inputsJson !== undefined && inputsJson !== null ? inputsJson : null;
+          let effectiveInputsJson = null;
           if (!effectiveSignature && effectiveInputsJson === null && !/^C[0-9]+$/.test(signScope)) {
             effectiveInputsJson = {
               gateId: matchedGate?.gateId || scope,
@@ -1824,18 +1973,30 @@ export function createWorkbenchServer({
           }
 
           let refId = null;
+          let sent;
           if (sessionId) {
-            const sendRes = await orcaBridge.sendMessage(sessionId, sessionMsg);
+            const latest = readState(proj);
+            if (!latest || JSON.stringify(latest.pendingGate || null) !== JSON.stringify(gate)) {
+              return sendJson(res, 409, { ok: false, error: "审批预检期间门禁已变更" });
+            }
+            const sendRes = await dispatch.manager(proj, { kind: action, body: { ...body, signature: preRes.signature },
+              approval: { scope: signScope, signature: preRes.signature, gate, note: signNote }, response: res, text: sessionMsg });
             if (!sendRes.ok) {
               const errMsg = sendRes.error || "orca_send_failed";
               logServerError(req, pathname, 502, slug, errMsg);
               return sendJson(res, 502, { ok: false, error: errMsg });
             }
-            refId = sendRes.receiptId || gateSigner.generateLocalReceiptRef("wb-orca");
+            sent = sendRes;
+            refId = sendRes.receiptId;
           } else {
             refId = gateSigner.generateLocalReceiptRef("wb-local");
           }
 
+          const latestGate = refreshScan({force:true}).detailsBySlug.get(slug)?.pendingGates.find(g=>g.scope===scope);
+          if (!latestGate || JSON.stringify(latestGate) !== JSON.stringify(current) ||
+              JSON.stringify(readState(proj)?.pendingGate || null) !== JSON.stringify(gate)) {
+            return sendJson(res,409,{ok:false,error:"待签内容已变化，保留原回执，禁止重发"});
+          }
           const signRes = await gateSigner.sign({
             projectDir,
             slug,
@@ -1843,8 +2004,7 @@ export function createWorkbenchServer({
             ref: refId,
             role: "user",
             decisionText: enginePhrase,
-            inputsJson: effectiveInputsJson,
-            signature: effectiveSignature,
+            signature: preRes.signature,
             note: signNote,
           });
           if (!signRes.ok) {
@@ -1853,7 +2013,7 @@ export function createWorkbenchServer({
           }
 
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
+            await patchDecision({ pendingGate: null, lastRejectedGate: null }, sent);
             await gateSigner.recordEvent(projectDir, "gate_approved", {
               scope,
               ...(signScope !== scope ? { signScope } : {}),
@@ -1885,7 +2045,7 @@ export function createWorkbenchServer({
           const reworkText = `${reworkSummary}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
-            sendRes = await orcaBridge.sendMessage(sessionId, reworkText);
+            sendRes = await dispatch.manager(proj, { kind: action, body, response: res, text: reworkText });
             if (!sendRes.ok) {
               const errMsg = sendRes.error || "orca_send_failed";
               logServerError(req, pathname, 502, slug, errMsg);
@@ -1904,11 +2064,11 @@ export function createWorkbenchServer({
             const rejectedGateId = body.gateId || matchedGate?.gateId || null;
             const stageLabel = `${scope} · 已打回返修，等待主控处理`;
             const rejectedAt = new Date().toISOString();
-            await gateSigner.patchState(projectDir, {
+            await patchDecision({
               pendingGate: null,
               status: "running",
               currentStageLabel: stageLabel,
-              tracks: { main: { status: "running", stage: stageLabel } },
+              tracks: { main: { status: "running" } },
               lastRejectedGate: {
                 scope,
                 gateId: rejectedGateId,
@@ -1919,7 +2079,7 @@ export function createWorkbenchServer({
               rejectedScopes: {
                 [scope]: { signature: rejectedSig, note: reworkLead, rejectedAt },
               },
-            });
+            }, sendRes);
             await gateSigner.recordEvent(projectDir, "gate_rejected", {
               scope,
               gateId: rejectedGateId,
@@ -1952,7 +2112,7 @@ export function createWorkbenchServer({
           const msg = `${msgBase}${attachmentBlock}`;
           let sendRes = null;
           if (sessionId) {
-            sendRes = await orcaBridge.sendMessage(sessionId, msg);
+            sendRes = await dispatch.manager(proj, { kind: action, body, response: res, text: msg });
             if (!sendRes.ok) {
               const errMsg = sendRes.error || "orca_send_failed";
               logServerError(req, pathname, 502, slug, errMsg);
@@ -1966,7 +2126,7 @@ export function createWorkbenchServer({
             note: isCustom ? "custom" : (selectedOption || ""),
           });
           if (fs.existsSync(path.join(projectDir, ".workbench", "state.json"))) {
-            await gateSigner.patchState(projectDir, { pendingGate: null, lastRejectedGate: null });
+            await patchDecision({ pendingGate: null, lastRejectedGate: null }, sendRes);
             await gateSigner.recordEvent(
               projectDir,
               action,
@@ -1993,7 +2153,7 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 400, slug, "empty_message");
           return sendJson(res, 400, { ok: false, error: "empty_message" });
         }
-        const scanned = refreshScan({ force: false });
+        const scanned = refreshScan({ force: true });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) {
           logServerError(req, pathname, 404, slug, "project_not_found");
@@ -2003,14 +2163,14 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 409, slug, "session_not_bound");
           return sendJson(res, 409, { ok: false, error: "session_not_bound" });
         }
-        const sendRes = await orcaBridge.sendMessage(proj.orca.sessionId, text);
+        const sendRes = await dispatch.manager(proj, { kind: "message", body, response: res, text });
         if (!sendRes.ok) {
           logServerError(req, pathname, 502, slug, sendRes.error || "orca_send_failed");
           return sendJson(res, 502, sendRes);
         }
         sessionIdleMap.delete(slug);
         lastSessionMessageAtMap.set(slug, Date.now());
-        return sendJson(res, 200, sendRes);
+        return sendJson(res, 200, { ok: true, receiptId: sendRes.receiptId });
       }
 
       // 7a. POST /api/projects/:slug/session/message（轻量发消息/传图/附带画布帧给主控）
@@ -2018,7 +2178,7 @@ export function createWorkbenchServer({
       if (req.method === "POST" && sessionMsgMatch) {
         const slug = sessionMsgMatch[1];
         const body = await readJsonBody(req);
-        const scanned = refreshScan({ force: false });
+        const scanned = refreshScan({ force: true });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) {
           logServerError(req, pathname, 404, slug, "project_not_found");
@@ -2045,7 +2205,7 @@ export function createWorkbenchServer({
         }
         const lead = cleanText || "请查看附带的画面/文件并按此跟进处理。";
         const fullMessage = `${lead}${formatAttachmentPromptBlock(attRes.items)}`;
-        const sendRes = await orcaBridge.sendMessage(sessionId, fullMessage);
+        const sendRes = await dispatch.manager(proj, { kind: "message", body, response: res, text: fullMessage });
         if (!sendRes.ok) {
           const errMsg = sendRes.error || "orca_send_failed";
           logServerError(req, pathname, 502, slug, errMsg);
@@ -2072,7 +2232,7 @@ export function createWorkbenchServer({
       if (req.method === "POST" && retryMatch) {
         const slug = retryMatch[1];
         const body = await readJsonBody(req);
-        const scanned = refreshScan({ force: false });
+        const scanned = refreshScan({ force: true });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) {
           logServerError(req, pathname, 404, slug, "project_not_found");
@@ -2089,7 +2249,7 @@ export function createWorkbenchServer({
         }
         const cleanPrompt = String(body?.prompt ?? "继续").trim() || "继续";
         cancelRetryTimer(slug);
-        const sendRes = await orcaBridge.sendMessage(sessionId, cleanPrompt);
+        const sendRes = await dispatch.manager(proj, { kind: "retry", body, response: res, text: cleanPrompt });
         if (!sendRes.ok) {
           const errMsg = sendRes.error || "orca_send_failed";
           logServerError(req, pathname, 502, slug, errMsg);
@@ -2119,7 +2279,7 @@ export function createWorkbenchServer({
           logServerError(req, pathname, 400, slug, "missing_host_id");
           return sendJson(res, 400, { ok: false, error: "missing_host_id" });
         }
-        const scanned = refreshScan({ force: false });
+        const scanned = refreshScan({ force: true });
         const proj = scanned.detailsBySlug.get(slug);
         if (!proj) {
           logServerError(req, pathname, 404, slug, "project_not_found");
@@ -2137,15 +2297,13 @@ export function createWorkbenchServer({
         const oldSessionId = proj.orca?.sessionId || null;
 
         const prompt = buildFailoverPrompt({ proj, hostId, oldSessionId, note, repoRoot });
-        const launchRes = await orcaBridge.launchSession({
+        const launchRes = await dispatch.manager(proj, { kind: "switch", body, response: res, launch: {
           mode: targetMode,
-          worktreePath: path.dirname(proj.paths.main),
-          targetKind: proj.skill === "scenic-history-video" ? "travel" : "video",
           hostId,
           modelId,
           effort,
           prompt,
-        });
+        } });
         if (!launchRes.ok) {
           const errMsg = launchRes.error || "orca_launch_failed";
           logServerError(req, pathname, 502, slug, errMsg);
@@ -2154,19 +2312,6 @@ export function createWorkbenchServer({
 
         // 仅在新会话确认启动成功后才取消旧定时器并切换绑定，避免启动失败破坏原会话
         cancelRetryTimer(slug);
-        db.upsertSession({
-          slug,
-          mode: targetMode,
-          sessionId: launchRes.sessionId,
-          chatId: launchRes.chatId,
-          itemId: launchRes.itemId,
-          hostId,
-          modelId,
-          effort,
-          projectPath: proj.paths.main,
-          skill: proj.skill,
-        });
-
         const statePath = path.join(proj.paths.main, ".workbench", "state.json");
         if (fs.existsSync(statePath)) {
           let diskState = null;
@@ -2187,7 +2332,7 @@ export function createWorkbenchServer({
             proj.pendingGates?.some((g) => g.kind === "blocked_resolution" || g.scope === "unblock"),
           );
           const shouldClearBlockedGate = wasBlockedHold && (!diskGate || diskGateIsBlocked);
-          await gateSigner.patchState(proj.paths.main, {
+          const switched = await gateSigner.patchState(proj.paths.main, {
             status: "running",
             ...(wasBlockedHold ? { tracks: { main: { status: "running" } } } : {}),
             ...(shouldClearBlockedGate ? { pendingGate: null, lastRejectedGate: null } : {}),
@@ -2200,8 +2345,10 @@ export function createWorkbenchServer({
               modelId,
               effort,
               previousSessionId: oldSessionId,
+              ...(diskState?.orca?.pmSessionId ? { pmSessionId: launchRes.sessionId, pmChatId: launchRes.chatId, pmItemId: launchRes.itemId } : {}),
             },
-          });
+          }, { gate: diskGate, session: diskState?.orca?.sessionId || diskState?.orca?.pmSessionId ? oldSessionId : null });
+          if (!switched.ok) return sendJson(res, 409, { ok: false, error: "新会话已受理，原门禁或绑定变更，请核对" });
           await gateSigner.recordEvent(proj.paths.main, "session_switched", {
             previousSessionId: oldSessionId,
             sessionId: launchRes.sessionId,
@@ -2213,6 +2360,19 @@ export function createWorkbenchServer({
             ...(note ? { note } : {}),
           });
         }
+
+        db.upsertSession({
+          slug,
+          mode: targetMode,
+          sessionId: launchRes.sessionId,
+          chatId: launchRes.chatId,
+          itemId: launchRes.itemId,
+          hostId,
+          modelId,
+          effort,
+          projectPath: proj.paths.main,
+          skill: proj.skill,
+        });
 
         appendDecisionRow(proj.paths.main, {
           scope: "session-failover",
@@ -2300,6 +2460,9 @@ export function createWorkbenchServer({
         const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned, { allowWorkbenchMedia: true });
         if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
         const { baseReal, targetReal } = resolved;
+        if (!isDirectLoopbackRequest(req) && /\/(?:HANDOFF\.md|DECISIONS\.md|reviews\/[^/]+-(?:user|independent)\.(?:json|md))$/i.test(targetReal)) {
+          return sendJson(res, 403, { ok: false, error: "loopback_only" });
+        }
         if (/\.html?$/i.test(targetReal)) {
           const headers = { "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: 'self'; base-uri 'none'; frame-ancestors 'self'" };
           if (path.basename(targetReal) !== "article.html") return streamFileWithRange(req, res, targetReal, headers);
@@ -2325,6 +2488,9 @@ export function createWorkbenchServer({
         const resolved = resolveAuthorizedTarget(rootKey, relPath, scanned);
         if (!resolved.ok) return sendJson(res, resolved.status, { ok: false, error: resolved.error });
         const { targetReal } = resolved;
+        if (!isDirectLoopbackRequest(req) && /\/(?:HANDOFF\.md|DECISIONS\.md|reviews\/[^/]+-(?:user|independent)\.(?:json|md))$/i.test(targetReal)) {
+          return sendJson(res, 403, { ok: false, error: "loopback_only" });
+        }
 
         if (!DOC_ALLOWED_EXT_RE.test(targetReal)) {
           return sendJson(res, 403, {
@@ -2518,6 +2684,7 @@ export function createWorkbenchServer({
 
       return sendJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {
+      if (err.dispatchStatus) return sendJson(res, err.dispatchStatus, { ok: false, error: err.message });
       if (err.message === "payload_too_large") {
         return sendJson(res, 413, { ok: false, error: "payload_too_large" });
       }
@@ -2529,7 +2696,7 @@ export function createWorkbenchServer({
   return {
     server,
     db,
-    csrfToken,
+    csrfToken, rooms,
     async listen() {
       setupWatchers();
       try {
@@ -2539,6 +2706,7 @@ export function createWorkbenchServer({
       } catch {
         // 忽略首扫异常，等待后续请求或巡检恢复
       }
+      rooms.observe();
       startRuntimeLoop();
       startStateWatchLoop();
       await new Promise((resolve, reject) => {
@@ -2584,6 +2752,7 @@ export function createWorkbenchServer({
       }
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
+      await rooms.settle()?.catch(()=>{});
       db.close();
     },
   };

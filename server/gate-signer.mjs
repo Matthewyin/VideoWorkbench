@@ -114,8 +114,11 @@ export function createGateSigner({ repoRoot, pythonBin = process.env.WORKBENCH_P
       return runPython(stateScript, args);
     },
 
-    async patchState(projectDir, patchObj) {
-      return runPython(stateScript, ["patch", "--project", projectDir, "--json", JSON.stringify(patchObj)]);
+    async patchState(projectDir, patchObj, { gate, session } = {}) {
+      const args = ["patch", "--project", projectDir, "--json", JSON.stringify(patchObj)];
+      if (gate !== undefined) args.push("--expect-gate", JSON.stringify(gate));
+      if (session) args.push("--expect-session", session);
+      return runPython(stateScript, args);
     },
 
     async recordEvent(projectDir, kind, payload = {}) {

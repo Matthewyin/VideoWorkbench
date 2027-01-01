@@ -185,6 +185,21 @@ export function openWorkbenchDb(dataDir) {
     listSessions() {
       return stmtListSessions.all();
     },
+    updateLedger(change) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const row = stmtGetKv.get("dispatch_ledger");
+        const ledger = row ? JSON.parse(row.valueJson) : { jobs: [], stops: {}, events: {} };
+        const result = change(ledger);
+        const json = JSON.stringify(ledger);
+        if (json !== row?.valueJson) stmtSetKv.run("dispatch_ledger", json, new Date().toISOString());
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     setKv(key, value) {
       stmtSetKv.run(key, JSON.stringify(value), new Date().toISOString());
     },

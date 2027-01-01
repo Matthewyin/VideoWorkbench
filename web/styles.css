@@ -2933,3 +2933,30 @@ pre, code, kbd, samp {
   padding: 9px 14px;
   font-size: var(--wb-t-sm);
 }
+
+.wb-usage {
+  font-size: var(--wb-t-sm);
+  overflow-wrap: anywhere;
+  color: var(--wb-muted);
+}
+.wb-usage p { margin: 6px 0; }
+.wb-usage h3, .wb-usage strong { color: var(--wb-ink); }
+.wb-usage .is-limit { color: var(--wb-red); font-weight: 600; }
+.wb-usage .is-warn { color: var(--wb-amber); font-weight: 600; }
+.wb-usage details { border-top: 1px solid var(--wb-right-line); }
+.wb-usage summary { padding-block: 8px; }
+.wb-usage summary span + span { float: right; color: var(--wb-muted); font-weight: 400; }
+.wb-usage-session { padding: 8px 0; }
+.wb-token-totals {
+  margin: 8px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  gap: 6px 12px;
+}
+.wb-token-totals dd { margin: 0; font-size: var(--wb-t-body); color: var(--wb-ink); font-weight: 600; }
+.wb-usage-id { user-select: all; }
+form[data-start], .wb-usage form, .wb-usage label { display: grid; gap: 4px; min-width: 0; }
+form[data-start], .wb-usage form { padding: 8px 0 12px; gap: 8px; }
+form[data-start] :is(input, textarea, select), .wb-usage form :is(input, textarea, select) { min-width: 0; width: 100%; }
+.wb-usage form[data-work="finish"] label { display: flex; align-items: center; gap: 8px; }
+.wb-usage form[data-work="finish"] input[type="checkbox"] { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--wb-ink); }
